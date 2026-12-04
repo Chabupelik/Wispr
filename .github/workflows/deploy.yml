@@ -23,8 +23,11 @@ jobs:
         with:
           python-version: "3.10"
 
-      - name: Check Python syntax
-        run: python -m py_compile telegram_bot/bot.py
+      - name: Check Python syntax and run bot tests
+        run: |
+          pip install -q -r telegram_bot/requirements.txt
+          python -m compileall -q telegram_bot
+          python -m unittest discover -s telegram_bot/tests -t telegram_bot -p "test_*.py" -v
 
       - name: Set up Node.js
         uses: actions/setup-node@v4

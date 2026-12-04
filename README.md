@@ -67,7 +67,7 @@
   * `find` — показывает на экране клиента всплывающий баннер идентификации устройства;
   * `norm` — принудительно возвращает клиент в обычный режим и закрывает активные WISP-сокеты;
   * `del` — завершает процесс клиента и через фоновый PowerShell перезаписывает текущий `.exe` нулями, после чего удаляет исполняемый файл и `%TEMP%\ShellCache`.
-* **Команды и функции Telegram-бота (`telegram_bot/bot.py`):**
+* **Команды и функции Telegram-бота (`telegram_bot/app/routers/`):**
   * `/start`, `/help` — регистрация пользователя и подсказка по входу;
   * `/login`, `/code`, `/otp` — генерация одноразового 6-значного кода входа (сообщения автоматически удаляются через 2 минуты);
   * `/admin` — панель администратора с управлением пользователями и HWID-именами, просмотром логов устройств и WISP-хостов, статистикой трафика из Redis, редактированием IP/TG whitelist и отправкой команд `find` / `norm` / `del`.
@@ -94,7 +94,7 @@
 .
 ├── backend/                  # Fastify API (api/v1, repositories, schemas, models, services, migrations) и тесты
 ├── desktop/                  # Десктопный клиент (Vue 3 фронтенд + Rust/Tauri src-tauri)
-├── telegram_bot/             # Telegram-бот (aiogram) для OTP и администрирования
+├── telegram_bot/             # Telegram-бот (aiogram: routers, services, repositories, keyboards, states)
 ├── .github/workflows/        # Автоматическая проверка и деплой backend/bot на VPS
 ├── docker-compose.yml        # Сервисы db, redis, backend (127.0.0.1:9000 -> 8080) и bot
 ├── Dockerfile                # Контейнер Node.js 18 для backend
@@ -170,6 +170,7 @@
 ```bash
 cargo test --manifest-path desktop/src-tauri/Cargo.toml
 npm --prefix backend test
+python -m unittest discover -s telegram_bot/tests -t telegram_bot -p "test_*.py" -v
 ```
 
 ---
