@@ -32,7 +32,10 @@ jobs:
           node-version: "20"
 
       - name: Check Node.js syntax
-        run: node --check backend/src/index.js
+        run: find backend/src backend/test -name '*.js' -print0 | xargs -0 -n 1 node --check
+
+      - name: Install backend dependencies and run tests
+        run: npm --prefix backend install --no-audit --no-fund && npm --prefix backend test
 
   deploy:
     name: "Deploy Backend & Bot to VPS"
@@ -59,7 +62,7 @@ jobs:
             git clean -fd -e .env -e releases/
 
             git sparse-checkout init --cone
-            git sparse-checkout set backend telegram_bot docker-compose.yml Dockerfile database.sql .dockerignore
+            git sparse-checkout set backend telegram_bot docker-compose.yml Dockerfile .dockerignore
             git sparse-checkout reapply
 
             docker compose up -d --build

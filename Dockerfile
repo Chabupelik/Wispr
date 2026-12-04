@@ -7,6 +7,7 @@ WORKDIR /app
 COPY backend/package*.json ./
 RUN npm install --omit=dev
 
+COPY backend/migrations ./migrations
 COPY backend/src ./src
 
 ENTRYPOINT ["node"]

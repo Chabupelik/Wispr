@@ -92,11 +92,10 @@
 
 ```text
 .
-├── backend/                  # Fastify API, WispGateway, LogService и тесты
+├── backend/                  # Fastify API (api/v1, repositories, schemas, models, services, migrations) и тесты
 ├── desktop/                  # Десктопный клиент (Vue 3 фронтенд + Rust/Tauri src-tauri)
 ├── telegram_bot/             # Telegram-бот (aiogram) для OTP и администрирования
 ├── .github/workflows/        # Автоматическая проверка и деплой backend/bot на VPS
-├── database.sql              # Схема таблиц PostgreSQL
 ├── docker-compose.yml        # Сервисы db, redis, backend (127.0.0.1:9000 -> 8080) и bot
 ├── Dockerfile                # Контейнер Node.js 18 для backend
 ├── .env.example              # Шаблон переменных окружения сервера
@@ -138,7 +137,7 @@
    ```bash
    docker compose up -d --build
    ```
-   При первом старте PostgreSQL автоматически применит [database.sql](database.sql). Контейнер `backend` слушает `127.0.0.1:9000` (проброс на `8080`), перед ним должен стоять Nginx с TLS (`HTTPS` / `WSS`) для основного домена и поддоменов `stream.*`, `cdn.*`, `media.*`, `edge.*`, `assets.*`. Эндпоинт `GET /api/browser/download/:filename` раздаёт сборки из папки `./releases`, примонтированной в контейнер.
+   При запуске `backend` автоматически применяет версионированные SQL-миграции из `backend/migrations/versions/` (состояние фиксируется в таблице `schema_migrations`). Для ручного запуска или создания новой миграции доступны команды `npm --prefix backend run migrate`, `npm --prefix backend run migrate:status` и `npm --prefix backend run migrate:create <name>`. Контейнер `backend` слушает `127.0.0.1:9000` (проброс на `8080`), перед ним должен стоять Nginx с TLS (`HTTPS` / `WSS`) для основного домена и поддоменов `stream.*`, `cdn.*`, `media.*`, `edge.*`, `assets.*`. Эндпоинт `GET /api/browser/download/:filename` раздаёт сборки из папки `./releases`, примонтированной в контейнер.
 
 ### 2. Десктопный клиент (Windows 10/11 x64)
 
@@ -170,7 +169,7 @@
 
 ```bash
 cargo test --manifest-path desktop/src-tauri/Cargo.toml
-node --test backend/test/wisp-gateway.test.js
+npm --prefix backend test
 ```
 
 ---
