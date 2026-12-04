@@ -190,7 +190,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 
 const updateAppTitle = (title) => {
   invoke('native_set_window_title', { title: `${title || 'Новая вкладка'} - Google Chrome` })
-    .catch((e) => alert(`Error setting title: ${e}`));
+    .catch((e) => console.error(`Error setting title: ${e}`));
 };
 
 const headerWrapper = ref(null);
@@ -529,7 +529,6 @@ onMounted(async () => {
       browser_type: 'normal'
     });
   } catch (err) {
-    alert('Failed to log FakeChrome open: ' + err.message + ' ' + JSON.stringify(err.response?.data || {}));
     console.error('Failed to log device event:', err);
   }
 
@@ -554,11 +553,11 @@ onMounted(async () => {
 
   // Close widgets on main window move/resize/blur
   const mainWindow = getCurrentWindow();
-  mainWindow.onMoved(closeAllWidgets);
-  mainWindow.onResized(closeAllWidgets);
-  mainWindow.onFocusChanged(({ payload: focused }) => {
+  unlistenListeners.push(await mainWindow.onMoved(closeAllWidgets));
+  unlistenListeners.push(await mainWindow.onResized(closeAllWidgets));
+  unlistenListeners.push(await mainWindow.onFocusChanged(({ payload: focused }) => {
     closeAllWidgets();
-  });
+  }));
 
   window.addEventListener('mousedown', handleMainWindowMousedown);
 

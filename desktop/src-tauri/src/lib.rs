@@ -99,6 +99,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_device_id,
             start_tunnel,
+            update_tunnel_token,
             stop_tunnel,
             native_navigate_tab,
             native_switch_tab,
@@ -139,7 +140,7 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::CloseRequested { .. } => {}
-                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                tauri::WindowEvent::Resized(_) => {
                     let app = window.app_handle();
                     let win = app.get_window("main").or_else(|| app.windows().into_values().next());
                     if let Some(main_win) = win {

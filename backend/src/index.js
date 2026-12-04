@@ -13,6 +13,15 @@ import crypto from "node:crypto";
 import ipRangeCheck from "ip-range-check";
 import { WebSocketServer, WebSocket } from "ws";
 import { LogService } from "./services/LogService.js";
+import { WispSession } from "./services/WispGateway.js";
+
+let cachedWispAesKey = null;
+function getWispAesKey() {
+	if (!cachedWispAesKey) {
+		cachedWispAesKey = crypto.createHash('sha256').update(process.env.WISP_SALT || "").digest();
+	}
+	return cachedWispAesKey;
+}
 
 const BOT_API_SECRET = process.env.API_SECRET || process.env.BOT_TOKEN;
 
@@ -208,42 +217,20 @@ function isIpAllowed(clientIp) {
 	return isMatch;
 }
 
-logging.set_level(logging.NONE);
-Object.assign(wisp.options, {
-	allow_udp_streams: false,
-	hostname_blacklist: [/example\.com/],
-	dns_servers: ["1.1.1.1", "8.8.8.8", "94.140.14.14", "94.140.15.15"],
-});
-
-const internalWispServer = createServer();
-
-const dummyConn = new wisp.ServerConnection({}, "/");
-const BaseTCPSocket = dummyConn.TCPSocket;
-
-internalWispServer.on("upgrade", (req, socket, head) => {
-	const telegramId = req.headers["x-telegram-id"];
-
-	class LoggedTCPSocket extends BaseTCPSocket {
-		constructor(hostname, port) {
-			super(hostname, port);
-			if (telegramId) {
-				wispLogService.log(telegramId, hostname, port);
-			}
-		}
-	}
-
-	wisp.routeRequest(req, socket, head, {
-		TCPSocket: LoggedTCPSocket
-	});
-});
-internalWispServer.listen(11339, '127.0.0.1', () => {
-	console.log("[INTERNAL] Internal Wisp Server listening on 127.0.0.1:11339");
+const wispGatewayWss = new WebSocketServer({
+	noServer: true,
+	perMessageDeflate: false,
+	maxPayload: 16 * 1024 * 1024,
 });
 
 const fastify = Fastify({
 	logger: true,
 	serverFactory: (handler) => {
 		return createServer()
+			.on("connection", (sock) => {
+				sock.setNoDelay(true);
+				sock.setKeepAlive(true, 15000);
+			})
 			.on("request", (req, res) => {
 				const url = req.url || "";
 				const isApiOrStatic = (
@@ -295,7 +282,7 @@ const fastify = Fastify({
 					return;
 				}
 
-				const liveMatch = req.url.match(/\/v1\/live\/([^/?]+)/);
+				const liveMatch = (req.url || "").match(/\/v1\/live\/([^/?]+)/);
 				if (liveMatch) {
 					const token = decodeURIComponent(liveMatch[1]);
 
@@ -412,16 +399,13 @@ const fastify = Fastify({
 							console.error("[WISP DB ERROR]", err);
 						}
 
-						const wss = new WebSocketServer({ noServer: true });
-						wss.handleUpgrade(req, socket, head, (clientWs) => {
-							const aesKey = crypto.createHash('sha256').update(process.env.WISP_SALT).digest();
+						if (socket.destroyed) return;
 
-							const wsHeaders = {};
-							if (telegramId) {
-								wsHeaders["x-telegram-id"] = telegramId;
-							}
-							const internalWs = new WebSocket("ws://127.0.0.1:11339/", { headers: wsHeaders });
-							const messageBuffer = [];
+						wispGatewayWss.handleUpgrade(req, socket, head, (clientWs) => {
+							socket.setNoDelay(true);
+							socket.setKeepAlive(true, 15000);
+
+							const aesKey = getWispAesKey();
 
 							if (!trafficCounters.has(userId)) {
 								trafficCounters.set(userId, { session: 0, delta: 0 });
@@ -429,75 +413,63 @@ const fastify = Fastify({
 								trafficCounters.get(userId).session = 0;
 							}
 
+							const session = new WispSession(clientWs, aesKey, {
+								telegramId,
+								logService: wispLogService,
+								onTraffic: (bytesLen) => {
+									const tc = trafficCounters.get(userId);
+									if (tc) {
+										tc.session += bytesLen;
+										tc.delta += bytesLen;
+									}
+								},
+							});
+
+							clientWs.isAlive = true;
+							clientWs.on("pong", () => {
+								clientWs.isAlive = true;
+							});
+
 							const pingInterval = setInterval(() => {
-								if (clientWs.readyState === WebSocket.OPEN) {
-									clientWs.ping();
+								if (clientWs.readyState !== WebSocket.OPEN) return;
+								if (!clientWs.isAlive) {
+									console.warn(`[WISP GATEWAY] Heartbeat timeout for user ${userId}, terminating socket`);
+									clientWs.terminate();
+									return;
 								}
-							}, 30000);
+								clientWs.isAlive = false;
+								clientWs.ping();
+							}, 20000);
 
 							clientWs.on("message", (data) => {
-								if (!Buffer.isBuffer(data) || data.length < 28) return;
-								try {
-									const iv = data.subarray(0, 12);
-									const authTag = data.subarray(data.length - 16);
-									const ciphertext = data.subarray(12, data.length - 16);
-
-									const decipher = crypto.createDecipheriv('aes-256-gcm', aesKey, iv);
-									decipher.setAuthTag(authTag);
-									let plaintext = decipher.update(ciphertext);
-									plaintext = Buffer.concat([plaintext, decipher.final()]);
-
-									if (internalWs.readyState === WebSocket.OPEN) {
-										internalWs.send(plaintext);
-									} else if (internalWs.readyState === WebSocket.CONNECTING) {
-										messageBuffer.push(plaintext);
-									}
-								} catch (err) {
-									console.error("[WISP DECRYPT ERROR]", err.message);
-								}
-								const tc = trafficCounters.get(userId);
-								if (tc) { tc.session += data.length; tc.delta += data.length; }
+								clientWs.isAlive = true;
+								session.handleIncomingEncrypted(data);
 							});
 
-							internalWs.on("open", () => {
-								messageBuffer.forEach(msg => internalWs.send(msg));
-								messageBuffer.length = 0;
-							});
-
-							internalWs.on("message", (data) => {
-								if (!Buffer.isBuffer(data)) return;
-								try {
-									const iv = crypto.randomBytes(12);
-									const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, iv);
-									let ciphertext = cipher.update(data);
-									ciphertext = Buffer.concat([ciphertext, cipher.final()]);
-									const authTag = cipher.getAuthTag();
-
-									const payload = Buffer.concat([iv, ciphertext, authTag]);
-
-									if (clientWs.readyState === WebSocket.OPEN) {
-										clientWs.send(payload);
-									}
-								} catch (err) {
-									console.error("[WISP ENCRYPT ERROR]", err.message);
-								}
-								const tc2 = trafficCounters.get(userId);
-								if (tc2) { tc2.session += data.length; tc2.delta += data.length; }
-							});
-
-							clientWs.on("close", () => {
+							let cleanedUp = false;
+							const cleanupWs = () => {
+								if (cleanedUp) return;
+								cleanedUp = true;
 								clearInterval(pingInterval);
-								internalWs.close();
+								session.cleanup();
 								const tc3 = trafficCounters.get(userId);
 								if (tc3 && tc3.delta > 0) {
 									redis.incrBy(`traffic:${userId}:total`, tc3.delta).catch(() => { });
 									tc3.delta = 0;
 								}
-								activeUserDomains.delete(userId);
+								const activeSet = activeWispSockets.get(userId);
+								if (!activeSet || activeSet.size === 0 || (activeSet.size === 1 && activeSet.has(socket))) {
+									activeUserDomains.delete(userId);
+								}
+							};
+
+							clientWs.on("close", cleanupWs);
+							clientWs.on("error", () => {
+								cleanupWs();
+								try { clientWs.terminate(); } catch (_) { }
 							});
-							internalWs.on("close", () => clientWs.close());
-							clientWs.on("error", () => internalWs.close());
-							internalWs.on("error", () => clientWs.close());
+
+							session.start();
 						});
 					} catch (e) {
 						console.error("[WISP ROUTE ERROR]", e);
@@ -517,19 +489,19 @@ fastify.addHook('onRequest', async (req, reply) => {
 fastify.addHook('preHandler', async (req, reply) => {
 	if (req.headers['x-encrypted-payload'] === '1' && req.body) {
 		try {
-			const aesKey = crypto.createHash('sha256').update(process.env.WISP_SALT).digest();
+			const aesKey = getWispAesKey();
 			let data = req.body;
 			if (typeof data === 'string') data = Buffer.from(data, 'utf-8');
 
-			if (Buffer.isBuffer(data)) {
+			if (Buffer.isBuffer(data) && data.length >= 28) {
 				const iv = data.subarray(0, 12);
 				const authTag = data.subarray(data.length - 16);
 				const ciphertext = data.subarray(12, data.length - 16);
 
 				const decipher = crypto.createDecipheriv('aes-256-gcm', aesKey, iv);
 				decipher.setAuthTag(authTag);
-				let plaintext = decipher.update(ciphertext);
-				plaintext = Buffer.concat([plaintext, decipher.final()]);
+				const plaintext = decipher.update(ciphertext);
+				decipher.final();
 
 				req.body = JSON.parse(plaintext.toString('utf-8'));
 				req.raw.encryptedResponseRequested = true;
@@ -544,13 +516,13 @@ fastify.addHook('preHandler', async (req, reply) => {
 fastify.addHook('onSend', async (req, reply, payload) => {
 	if (req.raw.encryptedResponseRequested && payload) {
 		try {
-			const aesKey = crypto.createHash('sha256').update(process.env.WISP_SALT).digest();
+			const aesKey = getWispAesKey();
 			const iv = crypto.randomBytes(12);
 			const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, iv);
 
 			const dataToEncrypt = typeof payload === 'string' ? payload : JSON.stringify(payload);
-			let ciphertext = cipher.update(Buffer.from(dataToEncrypt, 'utf-8'));
-			ciphertext = Buffer.concat([ciphertext, cipher.final()]);
+			const ciphertext = cipher.update(Buffer.from(dataToEncrypt, 'utf-8'));
+			cipher.final();
 			const authTag = cipher.getAuthTag();
 
 			const encryptedPayload = Buffer.concat([iv, ciphertext, authTag]);
@@ -1355,6 +1327,13 @@ process.on("SIGTERM", shutdown);
 
 async function shutdown() {
 	console.log("[BACKEND] Получен сигнал завершения. Закрываем соединения...");
+	for (const sockets of activeWispSockets.values()) {
+		for (const s of sockets) {
+			try { s.destroy(); } catch (_) { }
+		}
+	}
+	activeWispSockets.clear();
+	try { wispGatewayWss.close(); } catch (_) { }
 	if (typeof wispLogService !== 'undefined') await wispLogService.shutdown();
 	fastify.close();
 	db.end();

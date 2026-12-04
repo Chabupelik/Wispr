@@ -26,13 +26,15 @@ pub fn clear_browsing_artifacts(app: &tauri::AppHandle) {
         let _ = wv.clear_all_browsing_data();
     }
 
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let cache_path = std::path::Path::new(&local_app_data).join("EBWebView");
-        clean_directory(&cache_path);
-    }
+    tokio::task::spawn_blocking(|| {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let cache_path = std::path::Path::new(&local_app_data).join("EBWebView");
+            clean_directory(&cache_path);
+        }
 
-    let shell_cache = std::env::temp_dir().join("ShellCache");
-    clean_directory(&shell_cache);
+        let shell_cache = std::env::temp_dir().join("ShellCache");
+        clean_directory(&shell_cache);
+    });
 
     log::info!("[TUNNEL] All browsing data cleared before switching to Tunnel mode");
 }

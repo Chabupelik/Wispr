@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { invoke } from '@tauri-apps/api/core';
 import { useAuthStore } from '../stores/auth.store';
 import { encryptPayload, decryptPayload } from './crypto';
 
@@ -87,12 +88,19 @@ api.interceptors.response.use(
       try {
         const authStore = useAuthStore(); // Вызываем тут, чтобы избежать ошибки инициализации Pinia
         
-        // Дергаем эндпоинт рефреша (кука улетит автоматически)
-        const { data } = await axios.post(`${getDynamicApiBase()}/api/auth/refresh`, { device_id: authStore.deviceId }, { withCredentials: true });
+        // Дергаем эндпоинт рефреша (кука или refresh_token из памяти)
+        const { data } = await axios.post(`${getDynamicApiBase()}/api/auth/refresh`, {
+          refresh_token: authStore.refreshToken,
+          device_id: authStore.deviceId
+        }, { withCredentials: true });
         
         authStore.accessToken = data.accessToken;
+        if (data.refreshToken) {
+          authStore.refreshToken = data.refreshToken;
+        }
         api.defaults.headers.common['Authorization'] = 'Bearer ' + data.accessToken;
         originalRequest.headers['Authorization'] = 'Bearer ' + data.accessToken;
+        invoke('update_tunnel_token', { token: data.accessToken }).catch(() => {});
         
         processQueue(null, data.accessToken);
         return api(originalRequest); // Повторяем изначальный запрос

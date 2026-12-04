@@ -272,7 +272,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 
 const updateAppTitle = (title) => {
   invoke('native_set_window_title', { title: `${title || 'Новая вкладка'} - Google Chrome` })
-    .catch((e) => alert(`Error setting title: ${e}`));
+    .catch((e) => console.error(`Error setting title: ${e}`));
 };
 
 const headerWrapper = ref(null);
@@ -397,8 +397,8 @@ const flyingItem = ref(null);
 
 let lastWidgetCloseTime = 0;
 
+const channel = new BroadcastChannel('downloads-channel');
 const syncDownloadsToWidget = () => {
-  const channel = new BroadcastChannel('downloads-channel');
   channel.postMessage({ type: 'sync', data: JSON.parse(JSON.stringify(sessionDownloads.value)) });
 };
 
@@ -457,7 +457,6 @@ const handleNewDownload = async (data) => {
   triggerFlyingAnimation(item.filename);
 };
 
-const channel = new BroadcastChannel('downloads-channel');
 channel.onmessage = (e) => {
   if (e.data.type === 'request-sync') {
     syncDownloadsToWidget();
@@ -489,6 +488,8 @@ const handleMainWindowMousedown = (e) => {
   }
 };
 
+let unlistenFns = [];
+
 onMounted(async () => {
   try {
     if (!authStore.deviceId) {
@@ -508,14 +509,14 @@ onMounted(async () => {
   window.addEventListener('mousedown', handleMainWindowMousedown);
 
   const mainWindow = getCurrentWindow();
-  mainWindow.onMoved(closeWidgetExternally);
-  mainWindow.onResized(closeWidgetExternally);
-  mainWindow.onFocusChanged(({ payload: focused }) => {
+  unlistenFns.push(await mainWindow.onMoved(closeWidgetExternally));
+  unlistenFns.push(await mainWindow.onResized(closeWidgetExternally));
+  unlistenFns.push(await mainWindow.onFocusChanged(({ payload: focused }) => {
     // Если главное окно получает фокус (например клик по нативному webview страницы)
     // или теряет фокус (альт-таб), закрываем виджет.
     // Виджет имеет свое окно, поэтому когда он открыт - главное окно не в фокусе.
     closeWidgetExternally();
-  });
+  }));
 
   const activeTab = browserStore.tabs.find(t => t.id === browserStore.activeTabId);
   if (activeTab && activeTab.url && activeTab.url !== 'about:blank') {
@@ -546,7 +547,7 @@ onMounted(async () => {
     isFullscreen.value = !!fs;
   }).catch(() => {});
 
-  listen('fullscreen-changed', (event) => {
+  unlistenFns.push(await listen('fullscreen-changed', (event) => {
     isFullscreen.value = !!event.payload;
     if (isFullscreen.value) {
       isHeaderRevealed.value = false;
@@ -555,16 +556,16 @@ onMounted(async () => {
       isHeaderRevealed.value = true;
       invoke('native_update_top_bar_height', { height: measuredHeaderHeight.value || 84 }).catch(() => {});
     }
-  });
+  }));
 
-  listen('show-fullscreen-header', (event) => {
+  unlistenFns.push(await listen('show-fullscreen-header', (event) => {
     if (isFullscreen.value && !isHeaderRevealed.value) {
       setHeaderVisible(true);
     }
-  });
+  }));
 
   // Подписка на события загрузки страниц из Rust
-  listen('webview-loading', (event) => {
+  unlistenFns.push(await listen('webview-loading', (event) => {
     const { tabId, url } = event.payload;
     const tab = browserStore.tabs.find(t => t.id === tabId);
     if (tab) {
@@ -573,9 +574,9 @@ onMounted(async () => {
         inputUrl.value = formatDisplayUrl(url);
       }
     }
-  });
+  }));
 
-  listen('webview-loaded', (event) => {
+  unlistenFns.push(await listen('webview-loaded', (event) => {
     const { tabId, url } = event.payload;
     const tab = browserStore.tabs.find(t => t.id === tabId);
     if (tab) {
@@ -583,13 +584,11 @@ onMounted(async () => {
       tab.url = url;
       if (browserStore.activeTabId === tabId) {
         inputUrl.value = formatDisplayUrl(url);
-        // Force show the webview once it's loaded to fix the issue where it stays hidden
-        invoke('native_switch_tab', { tabId }).catch(() => {});
       }
     }
-  });
+  }));
 
-  listen('webview-title-changed', (event) => {
+  unlistenFns.push(await listen('webview-title-changed', (event) => {
     const { tabId, tab_id, title } = event.payload || {};
     const tId = tabId || tab_id;
     const tab = browserStore.tabs.find(t => t.id === tId);
@@ -599,9 +598,9 @@ onMounted(async () => {
         updateAppTitle(tab.title);
       }
     }
-  });
+  }));
 
-  listen('webview-favicon-changed', (event) => {
+  unlistenFns.push(await listen('webview-favicon-changed', (event) => {
     const { tab_id, favicon } = event.payload || {};
     if (tab_id && favicon) {
       const tab = browserStore.tabs.find(t => t.id === tab_id);
@@ -609,19 +608,19 @@ onMounted(async () => {
         tab.favicon = favicon;
       }
     }
-  });
+  }));
 
-  listen('webview-download-started', (event) => {
+  unlistenFns.push(await listen('webview-download-started', (event) => {
     const { tabId, url, filename } = event.payload || {};
     handleNewDownload({ url, filename: filename || 'file' });
-  });
+  }));
 
   // Открытие новой вкладки по запросу из WebView (window.open / target=_blank)
-  listen('open-new-tab', (event) => {
+  unlistenFns.push(await listen('open-new-tab', (event) => {
     const { url } = event.payload || {};
     if (!url) return;
     browserStore.addTab(url);
-  });
+  }));
 });
 
 onUnmounted(() => {
@@ -630,6 +629,12 @@ onUnmounted(() => {
   }
   window.removeEventListener('resize', checkScrollArrows);
   window.removeEventListener('keydown', handleGlobalKeydown);
+  window.removeEventListener('mousedown', handleMainWindowMousedown);
+  unlistenFns.forEach(u => {
+    if (typeof u === 'function') u();
+  });
+  unlistenFns = [];
+  channel.close();
 
   if (resizeObserver && headerWrapper.value) {
     resizeObserver.unobserve(headerWrapper.value);

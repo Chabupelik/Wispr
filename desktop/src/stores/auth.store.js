@@ -3,6 +3,7 @@ import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import axios from 'axios';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { useBrowserStore } from './browser.store';
 import { fetchEventSource } from '@microsoft/fetch-event-source';
@@ -24,6 +25,7 @@ const getDynamicApiBase = () => {
 export const useAuthStore = defineStore('auth', () => {
     const user = ref(null);
     const accessToken = ref('');
+    const refreshToken = ref('');
     const deviceId = ref('');
     const proxyInfo = ref(null);
     const isProxyReady = ref(false);
@@ -34,7 +36,10 @@ export const useAuthStore = defineStore('auth', () => {
     let sseAbortController = null;
     let sseRetryCount = 0;
     let sseRetryTimer = null;
+    let tokenRefreshTimer = null;
+    let unlistenTunnelAuth = null;
     const SSE_MAX_RETRY_DELAY_MS = 30000;
+    const TOKEN_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 
     const initSse = () => {
         if (sseAbortController) {
@@ -108,6 +113,48 @@ export const useAuthStore = defineStore('auth', () => {
         });
     };
 
+    const refreshSessionToken = async () => {
+        if (!refreshToken.value && !accessToken.value) return null;
+        try {
+            const { default: api } = await import('../services/api.js');
+            const { data } = await api.post('/api/auth/refresh', {
+                refresh_token: refreshToken.value,
+                device_id: deviceId.value
+            });
+            if (data.accessToken) {
+                accessToken.value = data.accessToken;
+                if (data.refreshToken) {
+                    refreshToken.value = data.refreshToken;
+                }
+                axios.defaults.headers.common['Authorization'] = `Bearer ${data.accessToken}`;
+                api.defaults.headers.common['Authorization'] = `Bearer ${data.accessToken}`;
+                await invoke('update_tunnel_token', { token: data.accessToken }).catch(() => {});
+                return data.accessToken;
+            }
+        } catch (e) {
+            console.error('[AUTH] Session token refresh failed:', e);
+            throw e;
+        }
+        return null;
+    };
+
+    const startTokenRefreshLoop = () => {
+        if (tokenRefreshTimer) {
+            clearInterval(tokenRefreshTimer);
+        }
+        tokenRefreshTimer = setInterval(() => {
+            if (!accessToken.value || !refreshToken.value) return;
+            refreshSessionToken().catch(() => {});
+        }, TOKEN_REFRESH_INTERVAL_MS);
+    };
+
+    const stopTokenRefreshLoop = () => {
+        if (tokenRefreshTimer) {
+            clearInterval(tokenRefreshTimer);
+            tokenRefreshTimer = null;
+        }
+    };
+
     const scheduleSSEReconnect = (needsTokenRefresh = false) => {
         if (sseAbortController?.signal.aborted) return; // Выход намеренный — не реконнектим
         if (!accessToken.value) return; // Не залогинен
@@ -120,12 +167,7 @@ export const useAuthStore = defineStore('auth', () => {
             if (!accessToken.value) return;
             if (needsTokenRefresh) {
                 try {
-                    // Импортируем api лениво, чтобы избежать циклических зависимостей
-                    const { default: api } = await import('../services/api.js');
-                    const { data } = await api.post('/api/auth/refresh', { device_id: deviceId.value });
-                    if (data.accessToken) {
-                        accessToken.value = data.accessToken;
-                    }
+                    await refreshSessionToken();
                 } catch (e) {
                     console.error('[SSE] Token refresh failed, giving up:', e);
                     return;
@@ -174,6 +216,7 @@ export const useAuthStore = defineStore('auth', () => {
             const token = data.accessToken;
             user.value = data.user;
             accessToken.value = token;
+            refreshToken.value = data.refreshToken || '';
             axios.defaults.headers.common['Authorization'] = `Bearer ${token}`;
 
 
@@ -196,6 +239,17 @@ export const useAuthStore = defineStore('auth', () => {
 
             const wispUrl = `wss://${assignedDomain}/v1/live/`;
             await startProxyTunnel(token, wispUrl);
+
+            if (unlistenTunnelAuth) {
+                unlistenTunnelAuth();
+                unlistenTunnelAuth = null;
+            }
+            unlistenTunnelAuth = await listen('tunnel-auth-error', (event) => {
+                console.warn('[TUNNEL] Auth rejected by server:', event.payload);
+                logout();
+            }).catch(() => null);
+
+            startTokenRefreshLoop();
 
             transitionPhase.value = 'morphing';
             setTimeout(() => {
@@ -247,10 +301,16 @@ export const useAuthStore = defineStore('auth', () => {
 
             user.value = null;
             accessToken.value = '';
+            refreshToken.value = '';
             isProxyReady.value = false;
             proxyInfo.value = null;
             transitionPhase.value = 'idle';
             delete axios.defaults.headers.common['Authorization'];
+            stopTokenRefreshLoop();
+            if (unlistenTunnelAuth) {
+                unlistenTunnelAuth();
+                unlistenTunnelAuth = null;
+            }
 
             const browserStore = useBrowserStore();
             if (browserStore && typeof browserStore.clearUserSession === 'function') {
@@ -263,6 +323,7 @@ export const useAuthStore = defineStore('auth', () => {
     return {
         user,
         accessToken,
+        refreshToken,
         deviceId,
         proxyInfo,
         isProxyReady,

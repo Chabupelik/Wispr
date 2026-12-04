@@ -6,6 +6,7 @@ description = "Enables all app commands"
 commands.allow = [
     "get_device_id",
     "start_tunnel",
+    "update_tunnel_token",
     "stop_tunnel",
     "encrypt_session_data",
     "decrypt_session_data",

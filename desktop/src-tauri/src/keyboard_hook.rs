@@ -1,5 +1,5 @@
 #[cfg(windows)]
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 #[cfg(windows)]
 use std::sync::OnceLock;
 #[cfg(windows)]
@@ -13,6 +13,27 @@ static HOOK: AtomicIsize = AtomicIsize::new(0);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 #[cfg(windows)]
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static F11_SWALLOWED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+const VK_SHIFT: i32 = 0x10;
+#[cfg(windows)]
+const VK_CONTROL: i32 = 0x11;
+#[cfg(windows)]
+const VK_MENU: i32 = 0x12;
+#[cfg(windows)]
+const VK_LWIN: i32 = 0x5B;
+#[cfg(windows)]
+const VK_RWIN: i32 = 0x5C;
+#[cfg(windows)]
+const VK_F11: u32 = 0x7A;
+#[cfg(windows)]
+const WM_KEYDOWN: usize = 0x0100;
+#[cfg(windows)]
+const WM_KEYUP: usize = 0x0101;
+#[cfg(windows)]
+const WM_SYSKEYUP: usize = 0x0105;
 
 #[cfg(windows)]
 #[derive(Clone, Copy)]
@@ -55,9 +76,19 @@ extern "system" {
     fn GetAncestor(h_wnd: isize, ga_flags: u32) -> isize;
     fn IsChild(h_wnd_parent: isize, h_wnd: isize) -> i32;
     fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+    fn GetAsyncKeyState(v_key: i32) -> i16;
     fn GetMessageW(lp_msg: *mut MSG, h_wnd: isize, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
     fn TranslateMessage(lp_msg: *const MSG) -> i32;
     fn DispatchMessageW(lp_msg: *const MSG) -> isize;
+}
+
+#[cfg(windows)]
+unsafe fn any_modifier_down() -> bool {
+    (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0
+        || (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0
+        || (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0
+        || (GetAsyncKeyState(VK_LWIN) as u16 & 0x8000) != 0
+        || (GetAsyncKeyState(VK_RWIN) as u16 & 0x8000) != 0
 }
 
 #[cfg(windows)]
@@ -125,27 +156,26 @@ unsafe fn is_our_app(fg_hwnd: isize) -> bool {
 
 #[cfg(windows)]
 unsafe extern "system" fn hook_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
-    if n_code >= 0 && (w_param == 0x0100 || w_param == 0x0104) {
+    if n_code >= 0 {
         let kbd = *(l_param as *const KBDLLHOOKSTRUCT);
-        if kbd.vk_code == 0x7A || kbd.vk_code == 0x1B {
-            let fg_hwnd = GetForegroundWindow();
-            if is_our_app(fg_hwnd) {
-                if let Some(app) = APP_HANDLE.get() {
-                    if kbd.vk_code == 0x7A {
-                        let app_clone = app.clone();
-                        let _ = app.run_on_main_thread(move || {
-                            let _ = crate::commands::native_toggle_fullscreen(app_clone);
-                        });
-                        return 1;
-                    } else if kbd.vk_code == 0x1B {
-                        if crate::commands::IS_FULLSCREEN.load(Ordering::SeqCst) {
+        if kbd.vk_code == VK_F11 {
+            if w_param == WM_KEYUP || w_param == WM_SYSKEYUP {
+                if F11_SWALLOWED.swap(false, Ordering::SeqCst) {
+                    return 1;
+                }
+            } else if w_param == WM_KEYDOWN && !any_modifier_down() {
+                let fg_hwnd = GetForegroundWindow();
+                if is_our_app(fg_hwnd) {
+                    let already_held = F11_SWALLOWED.swap(true, Ordering::SeqCst);
+                    if !already_held {
+                        if let Some(app) = APP_HANDLE.get() {
                             let app_clone = app.clone();
                             let _ = app.run_on_main_thread(move || {
-                                let _ = crate::commands::native_exit_fullscreen_if_active(app_clone);
+                                let _ = crate::commands::native_toggle_fullscreen(app_clone);
                             });
-                            return 1;
                         }
                     }
+                    return 1;
                 }
             }
         }

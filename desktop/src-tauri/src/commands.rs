@@ -17,7 +17,12 @@ pub async fn start_tunnel(
     manager: State<'_, TunnelManager>,
 ) -> Result<ProxyConnectionInfo, String> {
     crate::security::wipe::clear_browsing_artifacts(&app);
-    manager.start(&wisp_url, &token).await
+    manager.start_with_app(Some(app), &wisp_url, &token).await
+}
+
+#[tauri::command]
+pub fn update_tunnel_token(token: String, manager: State<'_, TunnelManager>) {
+    manager.update_token(&token);
 }
 
 #[tauri::command]

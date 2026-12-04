@@ -11,6 +11,7 @@ pub struct TabManager {
     tabs: Arc<Mutex<HashMap<String, String>>>,
     active_tab_id: Arc<Mutex<Option<String>>>,
     top_bar_height: Arc<Mutex<f64>>,
+    last_non_fs_top_bar_height: Arc<Mutex<f64>>,
 }
 
 impl TabManager {
@@ -19,12 +20,20 @@ impl TabManager {
             tabs: Arc::new(Mutex::new(HashMap::new())),
             active_tab_id: Arc::new(Mutex::new(None)),
             top_bar_height: Arc::new(Mutex::new(84.0)),
+            last_non_fs_top_bar_height: Arc::new(Mutex::new(84.0)),
         }
     }
 
     pub fn set_top_bar_height(&self, height: f64) {
-        let mut h = self.top_bar_height.lock();
-        *h = height;
+        if height > 0.0 {
+            *self.last_non_fs_top_bar_height.lock() = height;
+        }
+        *self.top_bar_height.lock() = height;
+    }
+
+    pub fn restore_non_fs_top_bar_height(&self) {
+        let last = *self.last_non_fs_top_bar_height.lock();
+        *self.top_bar_height.lock() = if last > 0.0 { last } else { 84.0 };
     }
 
     pub fn get_target_geometry(&self, window: &tauri::Window) -> (f64, f64, f64) {
@@ -48,12 +57,7 @@ impl TabManager {
             (800.0, 600.0)
         };
 
-        let top_bar_height = if is_fs && *self.top_bar_height.lock() == 0.0 {
-            0.0
-        } else {
-            *self.top_bar_height.lock()
-        };
-
+        let top_bar_height = *self.top_bar_height.lock();
         let content_height = (win_h - top_bar_height).max(100.0);
         (win_w, top_bar_height, content_height)
     }
@@ -66,7 +70,7 @@ impl TabManager {
     pub fn create_or_navigate_tab(&self, window: &tauri::Window, tab_id: &str, target_url: &str) -> Result<(), String> {
         let label = format!("tab-wv-{}", tab_id);
         log::debug!("[TAB_MANAGER] create_or_navigate_tab: tab_id={}, target_url={}, label={}", tab_id, target_url, label);
-        
+
         let is_blank = target_url.is_empty() || target_url == "about:blank";
         if is_blank {
             log::debug!("[TAB_MANAGER] Blank URL -> hiding all webviews");
@@ -106,8 +110,8 @@ impl TabManager {
         let top_bar_height = *self.top_bar_height.lock();
         let content_height = (logical_size.height - top_bar_height).max(100.0);
         let t_id = tab_id.to_string();
-        let t_id_ipc = t_id.clone();
-        
+        let t_id_ipc = serde_json::to_string(&t_id).unwrap_or_else(|_| "\"\"".to_string());
+
         let base_script = r#"
                 if (window !== window.top) return;
 
@@ -133,35 +137,34 @@ impl TabManager {
                   });
                 }
 
-                const notifyTitle = () => {
-                    if (!document.title) return;
-                    const title = document.title;
+                const __TAB_ID__ = {{TAB_ID_JSON}};
+
+                const _invokeTauri = (cmd, args) => {
                     try {
                         if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
-                            window.__TAURI__.core.invoke('native_title_changed', {
-                                tabId: '{{TAB_ID}}',
-                                title: title
-                            }).catch(() => {});
-                        } else if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
-                            window.__TAURI_INTERNALS__.invoke('native_title_changed', {
-                                tabId: '{{TAB_ID}}',
-                                title: title
-                            }).catch(() => {});
+                            return window.__TAURI__.core.invoke(cmd, args).catch(() => {});
+                        }
+                        if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
+                            return window.__TAURI_INTERNALS__.invoke(cmd, args).catch(() => {});
                         }
                     } catch (_) {}
+                    return null;
                 };
 
-                let lastTitle = document.title;
-                const checkTitle = () => {
-                    if (document.title && document.title !== lastTitle) {
-                        lastTitle = document.title;
-                        notifyTitle();
-                    }
+                let lastTitle = '';
+                const notifyTitle = () => {
+                    if (!document.title || document.title === lastTitle) return;
+                    lastTitle = document.title;
+                    _invokeTauri('native_title_changed', {
+                        tabId: __TAB_ID__,
+                        title: lastTitle
+                    });
                 };
 
-                const notifyFavicon = () => {
-                    let icon = '';
+                let lastFavicon = '';
+                const checkFavicon = () => {
                     const links = document.querySelectorAll('link[rel="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]');
+                    let icon = '';
                     if (links.length > 0) {
                         for (let i = links.length - 1; i >= 0; i--) {
                             if (links[i].href) {
@@ -170,65 +173,52 @@ impl TabManager {
                             }
                         }
                     }
-                    if (!icon) {
+                    if (!icon && window.location && window.location.origin && window.location.origin !== 'null') {
                         icon = window.location.origin + '/favicon.ico';
                     }
-                    try {
-                        if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
-                            window.__TAURI__.core.invoke('native_favicon_changed', {
-                                tabId: '{{TAB_ID}}',
-                                favicon: icon
-                            }).catch(() => {});
-                        } else if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
-                            window.__TAURI_INTERNALS__.invoke('native_favicon_changed', {
-                                tabId: '{{TAB_ID}}',
-                                favicon: icon
-                            }).catch(() => {});
-                        }
-                    } catch (_) {}
-                };
-
-                let lastFavicon = '';
-                const checkFavicon = () => {
-                    const links = document.querySelectorAll('link[rel="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]');
-                    let currentFavicon = window.location.origin + '/favicon.ico';
-                    if (links.length > 0) {
-                        for (let i = links.length - 1; i >= 0; i--) {
-                            if (links[i].href) {
-                                currentFavicon = links[i].href;
-                                break;
-                            }
-                        }
-                    }
-                    if (currentFavicon !== lastFavicon) {
-                        lastFavicon = currentFavicon;
-                        notifyFavicon();
+                    if (icon && icon !== lastFavicon) {
+                        lastFavicon = icon;
+                        _invokeTauri('native_favicon_changed', {
+                            tabId: __TAB_ID__,
+                            favicon: icon
+                        });
                     }
                 };
 
-                setInterval(() => {
-                    checkTitle();
+                const setupHeadObserver = () => {
+                    notifyTitle();
                     checkFavicon();
-                }, 1000);
+                    const target = document.head || document.documentElement;
+                    if (!target || typeof MutationObserver === 'undefined') return;
+                    let pending = false;
+                    const obs = new MutationObserver(() => {
+                        if (pending) return;
+                        pending = true;
+                        queueMicrotask(() => {
+                            pending = false;
+                            notifyTitle();
+                            checkFavicon();
+                        });
+                    });
+                    obs.observe(target, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href'] });
+                };
 
-                window.addEventListener('DOMContentLoaded', notifyTitle);
-                window.addEventListener('load', notifyTitle);
+                if (document.readyState === 'loading') {
+                    window.addEventListener('DOMContentLoaded', setupHeadObserver, { once: true });
+                } else {
+                    setupHeadObserver();
+                }
+                window.addEventListener('load', () => {
+                    notifyTitle();
+                    checkFavicon();
+                });
 
                 const notifyUrl = (url) => {
-                    try {
-                        if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
-                            window.__TAURI__.core.invoke('native_url_changed', {
-                                tabId: '{{TAB_ID}}',
-                                url: url
-                            }).catch(() => {});
-                        } else if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
-                            window.__TAURI_INTERNALS__.invoke('native_url_changed', {
-                                tabId: '{{TAB_ID}}',
-                                url: url
-                            }).catch(() => {});
-                        }
-                    } catch (_) {}
-                    setTimeout(notifyTitle, 200);
+                    _invokeTauri('native_url_changed', {
+                        tabId: __TAB_ID__,
+                        url: url
+                    });
+                    setTimeout(notifyTitle, 150);
                 };
                 window.addEventListener('popstate', () => notifyUrl(window.location.href));
                 const originalPushState = history.pushState;
@@ -242,27 +232,14 @@ impl TabManager {
                     notifyUrl(window.location.href);
                 };
 
-                const _callTauriAction = (action) => {
-                    try {
-                        window.open('tauri-action://' + action, '_blank');
-                    } catch (_) {
-                        try {
-                            const a = document.createElement('a');
-                            a.href = 'tauri-action://' + action;
-                            a.target = '_blank';
-                            a.click();
-                        } catch (_) {}
-                    }
-                };
-
                 window.addEventListener('keydown', (e) => {
-                    if (e.key === 'F11') {
+                    if (e.key === 'F11' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
                         e.preventDefault();
                         e.stopPropagation();
-                        _callTauriAction('toggle-fullscreen');
-                    } else if (e.key === 'Escape') {
+                        _invokeTauri('native_toggle_fullscreen', {});
+                    } else if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
                         if (!document.fullscreenElement) {
-                            _callTauriAction('exit-fullscreen');
+                            _invokeTauri('native_exit_fullscreen_if_active', {});
                         }
                     }
                 }, true);
@@ -273,17 +250,17 @@ impl TabManager {
                         const now = Date.now();
                         if (now - _lastTopEdgeCheck > 200) {
                             _lastTopEdgeCheck = now;
-                            _callTauriAction('show-fullscreen-header');
+                            _invokeTauri('native_show_fullscreen_header', { show: true });
                         }
                     }
                 }, { passive: true });
 
                 document.addEventListener('fullscreenchange', () => {
                     const isElemFs = !!document.fullscreenElement;
-                    _callTauriAction(isElemFs ? 'enter-fullscreen' : 'exit-fullscreen');
+                    _invokeTauri('native_set_fullscreen', { fullscreen: isElemFs });
                 });
         "#;
-        let init_script = base_script.replace("{{TAB_ID}}", &t_id_ipc);
+        let init_script = base_script.replace("{{TAB_ID_JSON}}", &t_id_ipc);
 
         let t_id_load = t_id.clone();
         let app_handle_new_win = app_handle.clone();
@@ -352,94 +329,115 @@ impl TabManager {
                 }
                 true
             })
-            .on_page_load(move |webview, _payload| {
-                let _ = webview.eval(r#"
-                    if (!sessionStorage.getItem('first_load_done')) {
-                        sessionStorage.setItem('first_load_done', 'true');
-                        window.location.reload();
-                    }
-                "#);
+            .on_page_load(move |webview, payload| {
+                #[allow(non_snake_case)]
+                #[derive(serde::Serialize, Clone)]
+                struct LoadPayload {
+                    tabId: String,
+                    url: String,
+                }
 
-                if let Ok(url) = webview.url() {
-                    #[allow(non_snake_case)]
-                    #[derive(serde::Serialize, Clone)]
-                    struct Payload {
-                        tabId: String,
-                        url: String,
+                match payload.event() {
+                    tauri::webview::PageLoadEvent::Started => {
+                        let _ = webview.emit(
+                            "webview-loading",
+                            LoadPayload {
+                                tabId: t_id.clone(),
+                                url: payload.url().to_string(),
+                            },
+                        );
                     }
-                    let _ = webview.emit("webview-loaded", Payload {
-                        tabId: t_id.clone(),
-                        url: url.to_string(),
-                    });
+                    tauri::webview::PageLoadEvent::Finished => {
+                        let url_str = webview
+                            .url()
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|_| payload.url().to_string());
+                        let _ = webview.emit(
+                            "webview-loaded",
+                            LoadPayload {
+                                tabId: t_id.clone(),
+                                url: url_str,
+                            },
+                        );
 
-                    let script = format!(r#"
-                        (function() {{
-                            const t = document.title;
-                            if (t) {{
-                                if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {{
-                                    window.__TAURI__.core.invoke('native_title_changed', {{ tabId: '{}', title: t }});
-                                }} else if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
-                                    window.__TAURI_INTERNALS__.invoke('native_title_changed', {{ tabId: '{}', title: t }});
+                        let tab_id_json = serde_json::to_string(&t_id_load).unwrap_or_else(|_| "\"\"".to_string());
+                        let script = format!(
+                            r#"
+                            (function() {{
+                                const t = document.title;
+                                if (t) {{
+                                    if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {{
+                                        window.__TAURI__.core.invoke('native_title_changed', {{ tabId: {0}, title: t }}).catch(() => {{}});
+                                    }} else if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{
+                                        window.__TAURI_INTERNALS__.invoke('native_title_changed', {{ tabId: {0}, title: t }}).catch(() => {{}});
+                                    }}
                                 }}
-                            }}
-                        }})();
-                    "#, t_id_load, t_id_load);
-                    let _ = webview.eval(&script);
+                            }})();
+                            "#,
+                            tab_id_json
+                        );
+                        let _ = webview.eval(&script);
+                    }
                 }
             })
-            .on_download(move |webview, event| {
-                match event {
-                    tauri::webview::DownloadEvent::Requested { url, destination } => {
-                        log::debug!("[DOWNLOAD] Requested: {:?}", url);
+            .on_download(move |webview, event| match event {
+                tauri::webview::DownloadEvent::Requested { url, destination } => {
+                    log::debug!("[DOWNLOAD] Requested: {:?}", url);
 
-                        let file_name = url.path_segments()
-                            .and_then(|mut s| s.next_back())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("download")
-                            .to_string();
-                        let file_name = file_name.split('?').next().unwrap_or(&file_name).to_string();
+                    let file_name = url
+                        .path_segments()
+                        .and_then(|mut s| s.next_back())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("download")
+                        .to_string();
+                    let file_name = file_name.split('?').next().unwrap_or(&file_name).to_string();
 
-                        let dl_dir = if let Ok(profile) = std::env::var("USERPROFILE") {
-                            std::path::PathBuf::from(profile).join("Downloads")
-                        } else {
-                            std::env::temp_dir()
-                        };
-                        *destination = dl_dir.join(&file_name);
+                    let dl_dir = if let Ok(profile) = std::env::var("USERPROFILE") {
+                        std::path::PathBuf::from(profile).join("Downloads")
+                    } else {
+                        std::env::temp_dir()
+                    };
+                    *destination = dl_dir.join(&file_name);
 
-                        log::debug!("[DOWNLOAD] Saving to: {:?}", destination);
+                    log::debug!("[DOWNLOAD] Saving to: {:?}", destination);
 
-                        #[derive(serde::Serialize, Clone)]
-                        #[allow(non_snake_case)]
-                        struct DlPayload {
-                            tabId: String,
-                            url: String,
-                            filename: String,
-                        }
-                        use tauri::Emitter;
-                        let _ = webview.emit("webview-download-started", DlPayload {
+                    #[derive(serde::Serialize, Clone)]
+                    #[allow(non_snake_case)]
+                    struct DlPayload {
+                        tabId: String,
+                        url: String,
+                        filename: String,
+                    }
+                    use tauri::Emitter;
+                    let _ = webview.emit(
+                        "webview-download-started",
+                        DlPayload {
                             tabId: String::new(),
                             url: url.to_string(),
                             filename: file_name,
-                        });
-                        true
+                        },
+                    );
+                    true
+                }
+                tauri::webview::DownloadEvent::Finished { url: _, path, success } => {
+                    log::debug!("[DOWNLOAD] Finished: success={}, path={:?}", success, path);
+                    #[derive(serde::Serialize, Clone)]
+                    #[allow(non_snake_case)]
+                    struct DlFinishedPayload {
+                        success: bool,
+                        path: String,
                     }
-                    tauri::webview::DownloadEvent::Finished { url: _, path, success } => {
-                        log::debug!("[DOWNLOAD] Finished: success={}, path={:?}", success, path);
-                        #[derive(serde::Serialize, Clone)]
-                        #[allow(non_snake_case)]
-                        struct DlFinishedPayload {
-                            success: bool,
-                            path: String,
-                        }
-                        use tauri::Emitter;
-                        let _ = webview.emit("webview-download-finished", DlFinishedPayload {
+                    use tauri::Emitter;
+                    let _ = webview.emit(
+                        "webview-download-finished",
+                        DlFinishedPayload {
                             success,
                             path: path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
-                        });
-                        true
-                    }
-                    _ => true
+                        },
+                    );
+                    true
                 }
+                _ => true,
             });
 
         let _wv = window
@@ -465,9 +463,12 @@ impl TabManager {
 
     pub fn hide_all_webviews(&self, window: &tauri::Window) {
         let app_handle = window.app_handle();
-        let tabs_map = self.tabs.lock();
-        for (_, label) in tabs_map.iter() {
-            if let Some(wv) = app_handle.get_webview(label) {
+        let labels: Vec<String> = {
+            let tabs_map = self.tabs.lock();
+            tabs_map.values().cloned().collect()
+        };
+        for label in labels {
+            if let Some(wv) = app_handle.get_webview(&label) {
                 let _ = wv.set_position(tauri::LogicalPosition::new(-10000.0, -10000.0));
             }
         }
@@ -478,47 +479,42 @@ impl TabManager {
         let app_handle = window.app_handle();
 
         let (win_w, top_bar_height, content_height) = self.get_target_geometry(window);
-        let tabs_map = self.tabs.lock();
-        let mut found_active = false;
-        for (id, label) in tabs_map.iter() {
+        let entries: Vec<(String, String)> = {
+            let tabs_map = self.tabs.lock();
+            tabs_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+
+        let mut active_label: Option<String> = None;
+        for (id, label) in &entries {
             if id == tab_id {
-                if let Some(wv) = app_handle.get_webview(label) {
-                    log::debug!("[TAB_MANAGER] Showing webview: {}", label);
-                    let _ = wv.set_position(tauri::LogicalPosition::new(0.0, top_bar_height));
-                    let _ = wv.set_size(tauri::LogicalSize::new(win_w, content_height));
-                    let _ = wv.show();
-                    let _ = wv.set_focus();
-                    found_active = true;
-                }
-            }
-        }
-        
-        for (id, label) in tabs_map.iter() {
-            if id != tab_id {
-                if let Some(wv) = app_handle.get_webview(label) {
-                    let _ = wv.set_position(tauri::LogicalPosition::new(-10000.0, -10000.0));
-                }
+                active_label = Some(label.clone());
+            } else if let Some(wv) = app_handle.get_webview(label) {
+                let _ = wv.set_position(tauri::LogicalPosition::new(-10000.0, -10000.0));
             }
         }
 
-        if !found_active {
-            log::debug!("[TAB_MANAGER] No webview found for tab_id: {}. Moving all offscreen.", tab_id);
-            for (_, label) in tabs_map.iter() {
-                if let Some(wv) = app_handle.get_webview(label) {
-                    let _ = wv.set_position(tauri::LogicalPosition::new(-10000.0, -10000.0));
-                }
-            }
-            
+        let prev_active = {
             let mut active = self.active_tab_id.lock();
+            let prev = active.clone();
             *active = Some(tab_id.to_string());
-            
-            return Err("NOT_FOUND".to_string());
+            prev
+        };
+
+        if let Some(label) = active_label {
+            if let Some(wv) = app_handle.get_webview(&label) {
+                log::debug!("[TAB_MANAGER] Showing webview: {}", label);
+                let _ = wv.set_position(tauri::LogicalPosition::new(0.0, top_bar_height));
+                let _ = wv.set_size(tauri::LogicalSize::new(win_w, content_height));
+                let _ = wv.show();
+                if prev_active.as_deref() != Some(tab_id) {
+                    let _ = wv.set_focus();
+                }
+                return Ok(());
+            }
         }
 
-        let mut active = self.active_tab_id.lock();
-        *active = Some(tab_id.to_string());
-
-        Ok(())
+        log::debug!("[TAB_MANAGER] No webview found for tab_id: {}. Moving all offscreen.", tab_id);
+        Err("NOT_FOUND".to_string())
     }
 
     pub fn close_tab(&self, window: &tauri::Window, tab_id: &str) -> Result<(), String> {
@@ -553,9 +549,12 @@ impl TabManager {
 
     pub fn set_zoom(&self, window: &tauri::Window, tab_id: &str, zoom_factor: f64) -> Result<(), String> {
         let app_handle = window.app_handle();
-        let tabs_map = self.tabs.lock();
-        if let Some(label) = tabs_map.get(tab_id) {
-            if let Some(wv) = app_handle.get_webview(label) {
+        let label = {
+            let tabs_map = self.tabs.lock();
+            tabs_map.get(tab_id).cloned()
+        };
+        if let Some(lbl) = label {
+            if let Some(wv) = app_handle.get_webview(&lbl) {
                 let _ = wv.set_zoom(zoom_factor);
             }
         }
@@ -591,7 +590,7 @@ impl TabManager {
                 let tabs_map = self.tabs.lock();
                 tabs_map.get(&id).cloned()
             };
-            
+
             if let Some(lbl) = label {
                 if let Some(wv) = window.app_handle().get_webview(&lbl) {
                     let (win_w, top_bar_height, content_height) = self.get_target_geometry(window);
@@ -607,9 +606,12 @@ impl TabManager {
         let active_id = self.active_tab_id.lock().clone();
 
         if let Some(id) = active_id {
-            let tabs_map = self.tabs.lock();
-            if let Some(label) = tabs_map.get(&id) {
-                if let Some(win) = app_handle.get_webview_window(label) {
+            let label = {
+                let tabs_map = self.tabs.lock();
+                tabs_map.get(&id).cloned()
+            };
+            if let Some(lbl) = label {
+                if let Some(win) = app_handle.get_webview_window(&lbl) {
                     if focused {
                         let _ = win.show();
                     } else {
@@ -622,9 +624,12 @@ impl TabManager {
 
     pub fn go_back(&self, window: &tauri::Window, tab_id: &str) -> Result<(), String> {
         let app_handle = window.app_handle();
-        let tabs_map = self.tabs.lock();
-        if let Some(label) = tabs_map.get(tab_id) {
-            if let Some(wv) = app_handle.get_webview(label) {
+        let label = {
+            let tabs_map = self.tabs.lock();
+            tabs_map.get(tab_id).cloned()
+        };
+        if let Some(lbl) = label {
+            if let Some(wv) = app_handle.get_webview(&lbl) {
                 let _ = wv.eval("window.history.back();");
             }
         }
@@ -633,9 +638,12 @@ impl TabManager {
 
     pub fn go_forward(&self, window: &tauri::Window, tab_id: &str) -> Result<(), String> {
         let app_handle = window.app_handle();
-        let tabs_map = self.tabs.lock();
-        if let Some(label) = tabs_map.get(tab_id) {
-            if let Some(wv) = app_handle.get_webview(label) {
+        let label = {
+            let tabs_map = self.tabs.lock();
+            tabs_map.get(tab_id).cloned()
+        };
+        if let Some(lbl) = label {
+            if let Some(wv) = app_handle.get_webview(&lbl) {
                 let _ = wv.eval("window.history.forward();");
             }
         }
@@ -644,9 +652,12 @@ impl TabManager {
 
     pub fn reload(&self, window: &tauri::Window, tab_id: &str) -> Result<(), String> {
         let app_handle = window.app_handle();
-        let tabs_map = self.tabs.lock();
-        if let Some(label) = tabs_map.get(tab_id) {
-            if let Some(wv) = app_handle.get_webview(label) {
+        let label = {
+            let tabs_map = self.tabs.lock();
+            tabs_map.get(tab_id).cloned()
+        };
+        if let Some(lbl) = label {
+            if let Some(wv) = app_handle.get_webview(&lbl) {
                 let _ = wv.eval("window.location.reload();");
             }
         }

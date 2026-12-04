@@ -18,14 +18,87 @@ extern "system" {
 static WAS_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 pub static IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
+fn get_main_window(app: &tauri::AppHandle) -> Option<tauri::Window> {
+    app.get_window("main")
+        .or_else(|| app.windows().into_values().next())
+}
+
+fn apply_fullscreen_state(
+    app: &tauri::AppHandle,
+    win: &tauri::Window,
+    fullscreen: bool,
+) -> Result<(), String> {
+    IS_FULLSCREEN.store(fullscreen, Ordering::SeqCst);
+
+    if fullscreen {
+        let is_max = win.is_maximized().unwrap_or(false);
+        WAS_MAXIMIZED.store(is_max, Ordering::SeqCst);
+        if is_max {
+            let _ = win.unmaximize();
+        }
+        win.set_fullscreen(true).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        {
+            if let Ok(hwnd) = win.hwnd() {
+                if let Ok(Some(mon)) = win.current_monitor() {
+                    let pos = mon.position();
+                    let size = mon.size();
+                    unsafe {
+                        SetWindowPos(
+                            hwnd.0 as isize,
+                            0,
+                            pos.x,
+                            pos.y,
+                            size.width as i32,
+                            size.height as i32,
+                            0x0004 | 0x0020 | 0x0040,
+                        );
+                    }
+                }
+            }
+        }
+    } else {
+        win.set_fullscreen(false).map_err(|e| e.to_string())?;
+        if WAS_MAXIMIZED.load(Ordering::SeqCst) {
+            let _ = win.maximize();
+        }
+    }
+
+    let _ = win.emit("fullscreen-changed", fullscreen);
+
+    let tab_mgr = app.state::<TabManager>();
+    if fullscreen {
+        tab_mgr.set_top_bar_height(0.0);
+    } else {
+        tab_mgr.restore_non_fs_top_bar_height();
+    }
+    tab_mgr.sync_main_window_geometry(win);
+
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if let Some(w) = get_main_window(&app_clone) {
+            let tm = app_clone.state::<TabManager>();
+            tm.sync_main_window_geometry(&w);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        if let Some(w) = get_main_window(&app_clone) {
+            let tm = app_clone.state::<TabManager>();
+            tm.sync_main_window_geometry(&w);
+        }
+    });
+
+    Ok(())
+}
+
 pub fn minimize(app: &tauri::AppHandle) {
-    if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+    if let Some(win) = get_main_window(app) {
         let _ = win.minimize();
     }
 }
 
 pub fn maximize(app: &tauri::AppHandle) {
-    if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+    if let Some(win) = get_main_window(app) {
         if let Ok(is_maximized) = win.is_maximized() {
             if is_maximized {
                 let _ = win.unmaximize();
@@ -37,87 +110,28 @@ pub fn maximize(app: &tauri::AppHandle) {
 }
 
 pub fn close(app: &tauri::AppHandle) {
-    if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+    if let Some(win) = get_main_window(app) {
         let _ = win.close();
     }
 }
 
 pub fn set_title(app: &tauri::AppHandle, title: &str) {
-    if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+    if let Some(win) = get_main_window(app) {
         let _ = win.set_title(title);
     }
 }
 
 pub fn start_dragging(app: &tauri::AppHandle) {
-    if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+    if let Some(win) = get_main_window(app) {
         let _ = win.start_dragging();
     }
 }
 
 pub fn toggle_fullscreen(app: &tauri::AppHandle) -> Result<bool, String> {
-    if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+    if let Some(win) = get_main_window(app) {
         let is_fs = win.is_fullscreen().map_err(|e| e.to_string())?;
         let next_state = !is_fs;
-        IS_FULLSCREEN.store(next_state, Ordering::SeqCst);
-
-        if next_state {
-            let is_max = win.is_maximized().unwrap_or(false);
-            WAS_MAXIMIZED.store(is_max, Ordering::SeqCst);
-            if is_max {
-                let _ = win.unmaximize();
-            }
-            win.set_fullscreen(true).map_err(|e| e.to_string())?;
-            #[cfg(windows)]
-            {
-                if let Ok(hwnd) = win.hwnd() {
-                    if let Ok(Some(mon)) = win.current_monitor() {
-                        let pos = mon.position();
-                        let size = mon.size();
-                        unsafe {
-                            SetWindowPos(
-                                hwnd.0 as isize,
-                                0,
-                                pos.x,
-                                pos.y,
-                                size.width as i32,
-                                size.height as i32,
-                                0x0004 | 0x0020 | 0x0040,
-                            );
-                        }
-                    }
-                }
-            }
-        } else {
-            win.set_fullscreen(false).map_err(|e| e.to_string())?;
-            if WAS_MAXIMIZED.load(Ordering::SeqCst) {
-                let _ = win.maximize();
-            }
-        }
-
-        let _ = win.emit("fullscreen-changed", next_state);
-
-        let tab_mgr = app.state::<TabManager>();
-        if next_state {
-            tab_mgr.set_top_bar_height(0.0);
-        } else {
-            tab_mgr.set_top_bar_height(84.0);
-        }
-        tab_mgr.sync_main_window_geometry(&win);
-
-        let app_clone = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            if let Some(w) = app_clone.get_window("main") {
-                let tm = app_clone.state::<TabManager>();
-                tm.sync_main_window_geometry(&w);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            if let Some(w) = app_clone.get_window("main") {
-                let tm = app_clone.state::<TabManager>();
-                tm.sync_main_window_geometry(&w);
-            }
-        });
-
+        apply_fullscreen_state(app, &win, next_state)?;
         Ok(next_state)
     } else {
         Err("Main window not found".to_string())
@@ -125,67 +139,11 @@ pub fn toggle_fullscreen(app: &tauri::AppHandle) -> Result<bool, String> {
 }
 
 pub fn set_fullscreen(app: &tauri::AppHandle, fullscreen: bool) -> Result<bool, String> {
-    if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+    if let Some(win) = get_main_window(app) {
         let is_fs = win.is_fullscreen().map_err(|e| e.to_string())?;
         IS_FULLSCREEN.store(fullscreen, Ordering::SeqCst);
         if is_fs != fullscreen {
-            if fullscreen {
-                let is_max = win.is_maximized().unwrap_or(false);
-                WAS_MAXIMIZED.store(is_max, Ordering::SeqCst);
-                if is_max {
-                    let _ = win.unmaximize();
-                }
-                win.set_fullscreen(true).map_err(|e| e.to_string())?;
-                #[cfg(windows)]
-                {
-                    if let Ok(hwnd) = win.hwnd() {
-                        if let Ok(Some(mon)) = win.current_monitor() {
-                            let pos = mon.position();
-                            let size = mon.size();
-                            unsafe {
-                                SetWindowPos(
-                                    hwnd.0 as isize,
-                                    0,
-                                    pos.x,
-                                    pos.y,
-                                    size.width as i32,
-                                    size.height as i32,
-                                    0x0004 | 0x0020 | 0x0040,
-                                );
-                            }
-                        }
-                    }
-                }
-            } else {
-                win.set_fullscreen(false).map_err(|e| e.to_string())?;
-                if WAS_MAXIMIZED.load(Ordering::SeqCst) {
-                    let _ = win.maximize();
-                }
-            }
-
-            let _ = win.emit("fullscreen-changed", fullscreen);
-
-            let tab_mgr = app.state::<TabManager>();
-            if fullscreen {
-                tab_mgr.set_top_bar_height(0.0);
-            } else {
-                tab_mgr.set_top_bar_height(84.0);
-            }
-            tab_mgr.sync_main_window_geometry(&win);
-
-            let app_clone = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                if let Some(w) = app_clone.get_window("main") {
-                    let tm = app_clone.state::<TabManager>();
-                    tm.sync_main_window_geometry(&w);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                if let Some(w) = app_clone.get_window("main") {
-                    let tm = app_clone.state::<TabManager>();
-                    tm.sync_main_window_geometry(&w);
-                }
-            });
+            apply_fullscreen_state(app, &win, fullscreen)?;
         }
         Ok(fullscreen)
     } else {
@@ -194,7 +152,7 @@ pub fn set_fullscreen(app: &tauri::AppHandle, fullscreen: bool) -> Result<bool, 
 }
 
 pub fn is_fullscreen(app: &tauri::AppHandle) -> Result<bool, String> {
-    if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+    if let Some(win) = get_main_window(app) {
         win.is_fullscreen().map_err(|e| e.to_string())
     } else {
         Err("Main window not found".to_string())
@@ -202,7 +160,7 @@ pub fn is_fullscreen(app: &tauri::AppHandle) -> Result<bool, String> {
 }
 
 pub fn show_fullscreen_header(app: &tauri::AppHandle, show: bool) -> Result<(), String> {
-    if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+    if let Some(win) = get_main_window(app) {
         if let Ok(true) = win.is_fullscreen() {
             let _ = win.emit("show-fullscreen-header", show);
         }
@@ -213,33 +171,9 @@ pub fn show_fullscreen_header(app: &tauri::AppHandle, show: bool) -> Result<(), 
 }
 
 pub fn exit_fullscreen_if_active(app: &tauri::AppHandle) -> Result<bool, String> {
-    if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+    if let Some(win) = get_main_window(app) {
         if let Ok(true) = win.is_fullscreen() {
-            IS_FULLSCREEN.store(false, Ordering::SeqCst);
-            win.set_fullscreen(false).map_err(|e| e.to_string())?;
-            if WAS_MAXIMIZED.load(Ordering::SeqCst) {
-                let _ = win.maximize();
-            }
-            let _ = win.emit("fullscreen-changed", false);
-
-            let tab_mgr = app.state::<TabManager>();
-            tab_mgr.set_top_bar_height(84.0);
-            tab_mgr.sync_main_window_geometry(&win);
-
-            let app_clone = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                if let Some(w) = app_clone.get_window("main") {
-                    let tm = app_clone.state::<TabManager>();
-                    tm.sync_main_window_geometry(&w);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                if let Some(w) = app_clone.get_window("main") {
-                    let tm = app_clone.state::<TabManager>();
-                    tm.sync_main_window_geometry(&w);
-                }
-            });
-
+            apply_fullscreen_state(app, &win, false)?;
             return Ok(true);
         }
         Ok(false)
@@ -290,4 +224,3 @@ pub fn get_downloads_dir() -> String {
     }
     ".".to_string()
 }
-
