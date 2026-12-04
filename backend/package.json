@@ -16,6 +16,7 @@
   "dependencies": {
     "@fastify/cors": "^8.5.0",
     "@mercuryworkshop/wisp-js": "^0.4.1",
+    "@noble/curves": "^2.4.0",
     "fastify": "^4.26.2",
     "ip-range-check": "^0.2.1",
     "jsonwebtoken": "^9.0.2",

@@ -15,8 +15,8 @@ const getDynamicApiBase = () => {
 const api = axios.create({
   baseURL: getDynamicApiBase(), // Запросы пойдут на случайный поддомен
   timeout: 10000,
-  withCredentials: true, // ВАЖНО: разрешает отправку HttpOnly куки с Refresh токеном
-  responseType: 'blob' // Для поддержки расшифровки бинарных данных, если ответ зашифрован. Мы перехватим и распарсим.
+  withCredentials: true,
+  responseType: 'blob'
 });
 
 let isRefreshing = false;
@@ -30,14 +30,17 @@ const processQueue = (error, token = null) => {
   failedQueue = [];
 };
 
-// Перехватчик Запросов (Шифрование)
+// Шифрование через Rust SessionCryptoManager при наличии SPAKE2-сессии
 api.interceptors.request.use(async (config) => {
   if (['post', 'put', 'patch'].includes(config.method) && config.data && typeof config.data === 'object') {
     try {
-      const encryptedData = await encryptPayload(config.data);
-      config.data = encryptedData;
-      config.headers['X-Encrypted-Payload'] = '1';
-      config.headers['Content-Type'] = 'application/octet-stream';
+      const encrypted = await encryptPayload(config.data);
+      if (encrypted) {
+        config.data = encrypted.bytes;
+        config.headers['X-Encrypted-Payload'] = '1';
+        config.headers['X-Session-Uid'] = encrypted.sessionUid;
+        config.headers['Content-Type'] = 'application/octet-stream';
+      }
     } catch (e) {
       console.error('Ошибка шифрования payload:', e);
     }
@@ -45,7 +48,6 @@ api.interceptors.request.use(async (config) => {
   return config;
 });
 
-// Перехватчик Ответов
 api.interceptors.response.use(
   async (response) => {
     if (response.data instanceof Blob) {
@@ -61,21 +63,22 @@ api.interceptors.response.use(
           const text = await response.data.text();
           response.data = JSON.parse(text);
         } catch (e) {
-          // If it's not JSON, maybe leave it as text
-          try { response.data = await response.data.text(); } catch(err){}
+          try { response.data = await response.data.text(); } catch (err) {}
         }
       }
     }
     return response;
   },
   async (error) => {
-    const originalRequest = error.config;
+    const originalRequest = error.config || {};
 
-    // Если ошибка 401 и мы еще не пробовали обновить токен
-    if (error.response?.status === 401 && !originalRequest._retry) {
+    if (
+      error.response?.status === 401 &&
+      !originalRequest._retry &&
+      !String(originalRequest.url || '').includes('/api/auth/refresh')
+    ) {
       if (isRefreshing) {
-        // Если уже обновляем, ставим запрос в очередь
-        return new Promise(function(resolve, reject) {
+        return new Promise((resolve, reject) => {
           failedQueue.push({ resolve, reject });
         }).then(token => {
           originalRequest.headers['Authorization'] = 'Bearer ' + token;
@@ -87,28 +90,27 @@ api.interceptors.response.use(
       isRefreshing = true;
 
       try {
-        const authStore = useAuthStore(); // Вызываем тут, чтобы избежать ошибки инициализации Pinia
-        
-        // Дергаем эндпоинт рефреша (кука или refresh_token из памяти)
-        const { data } = await axios.post(`${getDynamicApiBase()}/api/auth/refresh`, {
+        const authStore = useAuthStore();
+        const { data } = await api.post('/api/auth/refresh', {
           refresh_token: authStore.refreshToken,
           device_id: authStore.deviceId
-        }, { withCredentials: true });
-        
+        });
+
         authStore.accessToken = data.accessToken;
         if (data.refreshToken) {
           authStore.refreshToken = data.refreshToken;
         }
         api.defaults.headers.common['Authorization'] = 'Bearer ' + data.accessToken;
+        axios.defaults.headers.common['Authorization'] = 'Bearer ' + data.accessToken;
         originalRequest.headers['Authorization'] = 'Bearer ' + data.accessToken;
         invoke('update_tunnel_token', { token: data.accessToken }).catch(() => {});
-        
+
         processQueue(null, data.accessToken);
-        return api(originalRequest); // Повторяем изначальный запрос
+        return api(originalRequest);
       } catch (refreshError) {
         processQueue(refreshError, null);
         const authStore = useAuthStore();
-        authStore.logout(); // Если рефреш сдох — выкидываем на страницу логина
+        authStore.logout();
         return Promise.reject(refreshError);
       } finally {
         isRefreshing = false;

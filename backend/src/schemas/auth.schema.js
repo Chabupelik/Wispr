@@ -22,13 +22,27 @@ export const OtpGenerateSchema = {
 	},
 };
 
-export const OtpVerifySchema = {
+export const ExchangeStartSchema = {
 	body: {
 		type: "object",
-		required: ["code"],
+		required: ["identity", "point"],
 		additionalProperties: true,
 		properties: {
-			code: { type: "string", minLength: 1 },
+			identity: { type: "string", minLength: 1, maxLength: 64 },
+			point: { type: "string", minLength: 1, maxLength: 128 },
+			device_id: { type: "string" },
+		},
+	},
+};
+
+export const ExchangeConfirmSchema = {
+	body: {
+		type: "object",
+		required: ["exchange_id", "proof"],
+		additionalProperties: true,
+		properties: {
+			exchange_id: { type: "string", minLength: 1, maxLength: 128 },
+			proof: { type: "string", minLength: 1, maxLength: 128 },
 			device_id: { type: "string" },
 		},
 	},

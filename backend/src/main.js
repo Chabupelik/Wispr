@@ -84,7 +84,7 @@ export function createApp({
 		}
 	});
 
-	registerEncryptionPlugin(app, container.security);
+	registerEncryptionPlugin(app, { security: container.security, redis: container.redis });
 	registerCorsPlugin(app);
 
 	app.setErrorHandler((err, _req, reply) => {

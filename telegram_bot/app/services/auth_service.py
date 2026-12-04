@@ -17,7 +17,7 @@ class AuthService:
                 return BotReply(
                     answer=(
                         "🎉 *Регистрация успешна!*\n\n"
-                        "⚡ *Быстрый вход:* напиши команду /login чтобы получить одноразовый 6-значный код для входа в браузер."
+                        "⚡ *Быстрый вход:* напиши команду /login чтобы получить одноразовый код для входа в браузер."
                     ),
                     auto_delete_trigger=True,
                     auto_delete_sent=True,
@@ -51,9 +51,9 @@ class AuthService:
                 return BotReply(
                     answer=(
                         "🔑 *Твой одноразовый код для входа:*\n\n"
-                        f"#️⃣ `{code}`\n\n"
+                        f"#️⃣ `372://{code}`\n\n"
                         f"⏳ Код действителен *{expires} секунд*.\n"
-                        "Введи этот 6-значный код в окне браузера для входа."
+                        "Введи эту строку в адресной строке браузера для входа."
                     ),
                     auto_delete_trigger=True,
                     auto_delete_sent=True,

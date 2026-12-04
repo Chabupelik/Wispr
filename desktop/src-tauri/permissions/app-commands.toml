@@ -5,6 +5,12 @@ identifier = "allow-app-commands"
 description = "Enables all app commands"
 commands.allow = [
     "get_device_id",
+    "spake2_begin",
+    "spake2_complete",
+    "spake2_activate_session",
+    "crypto_encrypt_json",
+    "crypto_decrypt_b64",
+    "crypto_clear_session",
     "start_tunnel",
     "update_tunnel_token",
     "stop_tunnel",

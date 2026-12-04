@@ -7,22 +7,30 @@ pub mod tunnel;
 
 use browser::TabManager;
 use commands::*;
+use security::session::SessionCryptoManager;
+use security::wipe::AppCacheDir;
 use tauri::Manager;
 use tunnel::TunnelManager;
 
 #[tauri::command]
 fn force_exit(app: tauri::AppHandle) {
-    if let Some(tm) = app.try_state::<TunnelManager>() {
-        tm.shutdown();
-    }
-    keyboard_hook::stop();
+    let cache_dir = app
+        .try_state::<AppCacheDir>()
+        .map(|s| s.0.clone())
+        .unwrap_or_else(|| std::env::temp_dir().join("ShellCache"));
+
+    crate::security::wipe::zeroize_runtime_state(&app);
+    crate::security::wipe::destroy_all_windows_and_webviews(&app);
+    crate::security::self_destruct::spawn_cache_cleanup_for_exit(&cache_dir);
     std::process::exit(0);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let webview_data_dir = std::env::temp_dir().join("ShellCache");
-    crate::security::wipe::clean_directory(&webview_data_dir);
+    let cache_base = std::env::temp_dir().join("ShellCache");
+    crate::security::wipe::clean_stale_cache_dirs(&cache_base);
+    let webview_data_dir = cache_base.join(format!("s_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&webview_data_dir);
     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_data_dir);
 
     let (listener, proxy_port) = match std::net::TcpListener::bind("127.0.0.1:0") {
@@ -44,6 +52,8 @@ pub fn run() {
 
     let tunnel_manager = TunnelManager::new();
     let tab_manager = TabManager::new();
+    let crypto_manager = SessionCryptoManager::new();
+    let cache_dir_state = AppCacheDir(webview_data_dir);
 
     if let Some(listener) = listener {
         let _ = listener.set_nonblocking(true);
@@ -65,6 +75,8 @@ pub fn run() {
     if let Err(e) = tauri::Builder::default()
         .manage(tunnel_manager)
         .manage(tab_manager)
+        .manage(crypto_manager)
+        .manage(cache_dir_state)
         .setup(move |app| {
             #[cfg(debug_assertions)]
             {
@@ -83,7 +95,7 @@ pub fn run() {
                 log::info!("[CONFIG] VITE_API_DOMAIN = {}", option_env!("VITE_API_DOMAIN").unwrap_or("<не задан>"));
                 log::info!("[CONFIG] LOCAL_PROXY_PORT = {}", proxy_port);
                 log::info!("[CONFIG] VITE_UPSTREAM_PROXY = {}", option_env!("VITE_UPSTREAM_PROXY").unwrap_or("<не задан — прямое соединение>"));
-                log::info!("[CONFIG] WISP_SALT задан = {}", if option_env!("WISP_SALT").is_some() { "да" } else { "НЕТ — ошибка!" });
+                log::info!("[CONFIG] AUTH_KEY_EXCHANGE = SPAKE2 (Ed25519 + HKDF-SHA256)");
                 log::info!("=== WISP DIAGNOSTIC END ===");
             }
 
@@ -99,6 +111,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_device_id,
+            spake2_begin,
+            spake2_complete,
+            spake2_activate_session,
+            crypto_encrypt_json,
+            crypto_decrypt_b64,
+            crypto_clear_session,
             start_tunnel,
             update_tunnel_token,
             stop_tunnel,

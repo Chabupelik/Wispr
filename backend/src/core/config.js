@@ -12,7 +12,6 @@ export function loadSettings(env = process.env) {
 		databaseUrl: env.DATABASE_URL || "",
 		redisUrl: env.REDIS_URL || "",
 		jwtSecret: env.JWT_SECRET || "",
-		wispSalt: env.WISP_SALT || "",
 		botApiSecret: env.API_SECRET || env.BOT_TOKEN || "",
 		wispDomains: Object.freeze([
 			{ domain: `stream.${rootDomain}`, weight: 1 },

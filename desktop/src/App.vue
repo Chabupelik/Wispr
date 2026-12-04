@@ -76,6 +76,9 @@ onMounted(async () => {
       } catch (err) {
         console.error('Failed to log close event:', err);
       } finally {
+        authStore.user = null;
+        authStore.accessToken = '';
+        authStore.refreshToken = '';
         await invoke('force_exit').catch(() => {});
       }
     });

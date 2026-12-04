@@ -8,11 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::Emitter;
 use wisp::WispClient;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct TunnelCredentials {
     wisp_base_url: String,
     jwt_token: String,
+    wisp_enc_key: [u8; 32],
+    wisp_mac_key: [u8; 32],
 }
 
 #[derive(Clone)]
@@ -77,19 +80,18 @@ impl TunnelManager {
     pub fn update_token(&self, new_token: &str) {
         let mut creds = self.credentials.lock();
         if let Some(c) = creds.as_mut() {
+            c.jwt_token.zeroize();
             c.jwt_token = new_token.to_string();
         }
     }
 
-    pub async fn start(&self, wisp_base_url: &str, jwt_token: &str) -> Result<ProxyConnectionInfo, String> {
-        self.start_with_app(None, wisp_base_url, jwt_token).await
-    }
-
-    pub async fn start_with_app(
+    pub async fn start_with_keys(
         &self,
         app: Option<tauri::AppHandle>,
         wisp_base_url: &str,
         jwt_token: &str,
+        wisp_enc_key: [u8; 32],
+        wisp_mac_key: [u8; 32],
     ) -> Result<ProxyConnectionInfo, String> {
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         {
@@ -104,16 +106,20 @@ impl TunnelManager {
             *creds = Some(TunnelCredentials {
                 wisp_base_url: wisp_base_url.to_string(),
                 jwt_token: jwt_token.to_string(),
+                wisp_enc_key,
+                wisp_mac_key,
             });
         }
 
         let formatted_url = format_wisp_url(wisp_base_url, jwt_token);
         log::info!("[TUNNEL] Connecting to WISP: {}", wisp_base_url);
 
-        let wisp_client = WispClient::connect(&formatted_url).await.map_err(|e| {
-            log::error!("[TUNNEL] WispClient::connect() failed: {}", e);
-            e.to_string()
-        })?;
+        let wisp_client = WispClient::connect(&formatted_url, &wisp_enc_key, &wisp_mac_key)
+            .await
+            .map_err(|e| {
+                log::error!("[TUNNEL] WispClient::connect() failed: {}", e);
+                e.to_string()
+            })?;
 
         if self.generation.load(Ordering::SeqCst) != my_gen {
             wisp_client.close();
@@ -209,7 +215,7 @@ impl TunnelManager {
                     };
                     let url = format_wisp_url(&creds.wisp_base_url, &creds.jwt_token);
 
-                    match WispClient::connect(&url).await {
+                    match WispClient::connect(&url, &creds.wisp_enc_key, &creds.wisp_mac_key).await {
                         Ok(client) => break client,
                         Err(e) if e.is_auth_rejected() => {
                             log::error!("[TUNNEL] Авторизация WISP отклонена: {}", e);

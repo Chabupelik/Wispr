@@ -1,14 +1,57 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { loadSettings } from "../src/core/config.js";
 import { createContainer } from "../src/core/container.js";
+import {
+	computeProofHmac,
+	deriveSpake2SessionKeys,
+	hashTranscriptAB,
+	passwordToScalar,
+	randomScalar,
+	verifyProofHmac,
+} from "../src/core/spake2.js";
 import { createApp } from "../src/main.js";
+
+const CLIENT_M_POINT = ed25519.Point.fromHex("15cfd18e385952982b6a8f8c7854963b58e34388c8e6dae891db756481a02312");
+const CLIENT_N_POINT = ed25519.Point.fromHex("f04f2e7eb734b2a8f8b472eaf9c3c632576ac64aea650b496a8a20ff00e583c3");
+const CURVE_ORDER = ed25519.Point.Fn.ORDER;
+
+function startClientSpake2A({ password, idA, idB = "wispr-server" }) {
+	const pwBuf = Buffer.from(password, "utf-8");
+	const pwScalar = passwordToScalar(pwBuf);
+	const x = randomScalar();
+	const xPointBytes = Buffer.from(
+		ed25519.Point.BASE.multiply(x).add(CLIENT_M_POINT.multiply(pwScalar)).toBytes(),
+	);
+	const msgA = Buffer.concat([Buffer.from([0x41]), xPointBytes]);
+
+	return {
+		msgA,
+		finish(msgB) {
+			assert.equal(msgB.length, 33);
+			assert.equal(msgB[0], 0x42);
+			const yPointBytes = msgB.subarray(1, 33);
+			const yPoint = ed25519.Point.fromBytes(yPointBytes);
+			const negPw = (CURVE_ORDER - pwScalar) % CURVE_ORDER;
+			const zPoint = yPoint.add(CLIENT_N_POINT.multiply(negPw)).multiply(x);
+			const masterKey = hashTranscriptAB(
+				pwBuf,
+				Buffer.from(idA, "utf-8"),
+				Buffer.from(idB, "utf-8"),
+				xPointBytes,
+				yPointBytes,
+				Buffer.from(zPoint.toBytes()),
+			);
+			return deriveSpake2SessionKeys(masterKey);
+		},
+	};
+}
 
 function createTestSettings() {
 	return loadSettings({
 		ROOT_DOMAIN: "example.test",
 		JWT_SECRET: "super-secret-jwt-test-key",
-		WISP_SALT: "super-secret-wisp-salt",
 		API_SECRET: "bot-secret-token",
 	});
 }
@@ -161,7 +204,7 @@ test("bot auth blocks unauthenticated callers and registers users cleanly", asyn
 	}
 });
 
-test("OTP generation, verification, encrypted payload hook, and HWID token refresh work end-to-end", async () => {
+test("OTP generation, SPAKE2 zero-knowledge exchange, encrypted refresh, and per-session WISP HMAC work end-to-end", async () => {
 	const { app, container, db } = await buildTestServer();
 	try {
 		await app.inject({
@@ -179,31 +222,79 @@ test("OTP generation, verification, encrypted payload hook, and HWID token refre
 		});
 		assert.equal(otpRes.statusCode, 200);
 		const { code } = otpRes.json();
-		assert.match(code, /^\d{6}$/);
+		assert.match(code, /^\d{4}-\d{8}$/);
+		const [identity, secret] = code.split("-");
 
-		const verifyRes = await app.inject({
+		// Wrong OTP attempt still completes round 1 (no offline oracle) and fails confirmation
+		const badClient = startClientSpake2A({ password: "00000000", idA: identity });
+		const badExRes = await app.inject({
 			method: "POST",
-			url: "/api/auth/otp/verify",
-			payload: { code, device_id: "hwid-1" },
+			url: "/api/auth/exchange",
+			payload: { identity, point: badClient.msgA.toString("base64"), device_id: "hwid-1" },
 		});
-		assert.equal(verifyRes.statusCode, 200);
-		const authData = verifyRes.json();
-		assert.equal(authData.status, "ok");
+		assert.equal(badExRes.statusCode, 200);
+		const badKeys = badClient.finish(Buffer.from(badExRes.json().point, "base64"));
+		const badProof = computeProofHmac(badKeys.confirmClientKey, [
+			badExRes.json().exchange_id,
+			":",
+			"hwid-1",
+		]).toString("base64");
+		const badConfirmRes = await app.inject({
+			method: "POST",
+			url: "/api/auth/exchange/confirm",
+			payload: { exchange_id: badExRes.json().exchange_id, proof: badProof, device_id: "hwid-1" },
+		});
+		assert.equal(badConfirmRes.statusCode, 403);
+
+		// Valid SPAKE2 exchange
+		const client = startClientSpake2A({ password: secret, idA: identity });
+		const exRes = await app.inject({
+			method: "POST",
+			url: "/api/auth/exchange",
+			payload: { identity, point: client.msgA.toString("base64"), device_id: "hwid-1" },
+		});
+		assert.equal(exRes.statusCode, 200);
+		const { exchange_id: exchangeId, point: pointB } = exRes.json();
+		const sessionKeys = client.finish(Buffer.from(pointB, "base64"));
+		const clientProof = computeProofHmac(sessionKeys.confirmClientKey, [
+			exchangeId,
+			":",
+			"hwid-1",
+		]).toString("base64");
+
+		const confirmRes = await app.inject({
+			method: "POST",
+			url: "/api/auth/exchange/confirm",
+			payload: { exchange_id: exchangeId, proof: clientProof, device_id: "hwid-1" },
+		});
+		assert.equal(confirmRes.statusCode, 200);
+		const authData = container.security.decryptPayloadBufferWithKey(
+			sessionKeys.apiEncKey,
+			Buffer.from(confirmRes.json().encrypted_session, "base64"),
+		);
 		assert.ok(authData.accessToken);
 		assert.ok(authData.refreshToken);
+		assert.equal(
+			verifyProofHmac(
+				sessionKeys.confirmServerKey,
+				[exchangeId, ":", authData.accessToken],
+				authData.server_proof,
+			),
+			true,
+		);
 		assert.equal(db.deviceEvents.length, 1);
 		assert.equal(db.deviceEvents[0].event_type, "login");
 
-		// OTP cannot be replayed
+		// OTP cannot be replayed once confirmed
 		const replayRes = await app.inject({
 			method: "POST",
-			url: "/api/auth/otp/verify",
-			payload: { code, device_id: "hwid-1" },
+			url: "/api/auth/exchange",
+			payload: { identity, point: client.msgA.toString("base64"), device_id: "hwid-1" },
 		});
 		assert.equal(replayRes.statusCode, 400);
 
-		// Encrypted payload via X-Encrypted-Payload: 1 (preValidation decrypt -> schema -> onSend encrypt)
-		const encryptedReqBuf = container.security.encryptPayload({
+		// Encrypted payload via X-Encrypted-Payload: 1 + per-session apiKey
+		const encryptedReqBuf = container.security.encryptPayloadWithKey(sessionKeys.apiEncKey, {
 			refresh_token: authData.refreshToken,
 			device_id: "hwid-1",
 		});
@@ -213,14 +304,34 @@ test("OTP generation, verification, encrypted payload hook, and HWID token refre
 			headers: {
 				"content-type": "application/octet-stream",
 				"x-encrypted-payload": "1",
+				"x-session-uid": authData.user.id,
 			},
 			payload: encryptedReqBuf,
 		});
 		assert.equal(refreshRes.statusCode, 200);
 		assert.equal(refreshRes.headers["x-encrypted-payload"], "1");
-		const decryptedBody = container.security.decryptPayloadBuffer(refreshRes.rawPayload);
+		const decryptedBody = container.security.decryptPayloadBufferWithKey(
+			sessionKeys.apiEncKey,
+			refreshRes.rawPayload,
+		);
 		assert.equal(decryptedBody.status, "ok");
 		assert.ok(decryptedBody.accessToken);
+
+		// WISP HMAC check using session-derived wispMacKey still works after refresh
+		const sessionStored = JSON.parse(await container.redis.get(`session:${authData.user.id}`));
+		assert.ok(sessionStored.wispKey);
+		assert.ok(sessionStored.wispMacKey);
+		const ts = Math.floor(Date.now() / 1000).toString();
+		const wispSig = computeProofHmac(sessionKeys.wispMacKey, [decryptedBody.accessToken, ":", ts]).toString("hex");
+		assert.equal(
+			container.security.verifyWispSignatureWithKey(
+				Buffer.from(sessionStored.wispMacKey, "base64"),
+				decryptedBody.accessToken,
+				ts,
+				wispSig,
+			).ok,
+			true,
+		);
 
 		// Mismatched device_id rejected
 		const wrongDeviceRes = await app.inject({
@@ -312,12 +423,28 @@ test("device events, admin traffic, hwid_name, and user CRUD endpoints enforce a
 			headers: { "x-bot-token": "bot-secret-token" },
 			payload: { user_id: "999" },
 		});
-		const verifyRes = await app.inject({
+		const [identity, secret] = otpRes.json().code.split("-");
+		const client = startClientSpake2A({ password: secret, idA: identity });
+		const exRes = await app.inject({
 			method: "POST",
-			url: "/api/auth/otp/verify",
-			payload: { code: otpRes.json().code, device_id: "hw-1" },
+			url: "/api/auth/exchange",
+			payload: { identity, point: client.msgA.toString("base64"), device_id: "hw-1" },
 		});
-		const { accessToken, user } = verifyRes.json();
+		const sessionKeys = client.finish(Buffer.from(exRes.json().point, "base64"));
+		const proof = computeProofHmac(sessionKeys.confirmClientKey, [
+			exRes.json().exchange_id,
+			":",
+			"hw-1",
+		]).toString("base64");
+		const confirmRes = await app.inject({
+			method: "POST",
+			url: "/api/auth/exchange/confirm",
+			payload: { exchange_id: exRes.json().exchange_id, proof, device_id: "hw-1" },
+		});
+		const { accessToken, user } = container.security.decryptPayloadBufferWithKey(
+			sessionKeys.apiEncKey,
+			Buffer.from(confirmRes.json().encrypted_session, "base64"),
+		);
 
 		const hwidRes = await app.inject({
 			method: "POST",

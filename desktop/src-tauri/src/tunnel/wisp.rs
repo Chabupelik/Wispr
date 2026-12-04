@@ -2,9 +2,11 @@ use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use bytes::{Buf, Bytes};
 use futures_util::{SinkExt, StreamExt};
+use hmac::{Hmac, Mac};
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use rand::{rngs::StdRng, Rng, SeedableRng};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
+use zeroize::Zeroizing;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -270,7 +272,11 @@ impl WispClient {
         self.shared.teardown();
     }
 
-    pub async fn connect(wisp_url: &str) -> Result<Self, WispConnectError> {
+    pub async fn connect(
+        wisp_url: &str,
+        wisp_enc_key: &[u8; 32],
+        wisp_mac_key: &[u8; 32],
+    ) -> Result<Self, WispConnectError> {
         let parsed_url = Url::parse(wisp_url).map_err(|e| {
             log::error!("[WISP] Некорректный URL: {}", e);
             WispConnectError::Transient(format!("Некорректный WISP URL: {}", e))
@@ -356,11 +362,18 @@ impl WispClient {
             Ok(d) => d.as_secs().to_string(),
             Err(_) => "0".to_string(),
         };
-        let salt = obfstr::obfstr!(env!("WISP_SALT")).to_string();
 
-        let mut hasher = Sha256::new();
-        hasher.update(format!("{}{}{}", token, timestamp, salt).as_bytes());
-        let signature = format!("{:x}", hasher.finalize());
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(wisp_mac_key)
+            .map_err(|e| WispConnectError::Transient(format!("HMAC init error: {}", e)))?;
+        mac.update(token.as_bytes());
+        mac.update(b":");
+        mac.update(timestamp.as_bytes());
+        let sig_bytes = mac.finalize().into_bytes();
+        let mut signature = String::with_capacity(sig_bytes.len() * 2);
+        for b in sig_bytes.iter() {
+            use std::fmt::Write;
+            let _ = write!(signature, "{:02x}", b);
+        }
 
         let request = Request::builder()
             .uri(wisp_url)
@@ -417,10 +430,8 @@ impl WispClient {
 
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
-        let mut key_hasher = Sha256::new();
-        key_hasher.update(salt.as_bytes());
-        let key_bytes: [u8; 32] = key_hasher.finalize().into();
-        let aes_key = *Key::<Aes256Gcm>::from_slice(&key_bytes);
+        let key_bytes = Zeroizing::new(*wisp_enc_key);
+        let aes_key = Key::<Aes256Gcm>::from_slice(&*key_bytes);
 
         let mut initial_ctrl = VecDeque::new();
         // Announce per-stream receive window so server enforces per-stream RX flow control
@@ -444,7 +455,7 @@ impl WispClient {
         });
 
         let shared_tx = shared.clone();
-        let cipher_tx = Aes256Gcm::new(&aes_key);
+        let cipher_tx = Aes256Gcm::new(aes_key);
         tokio::spawn(async move {
             let mut rng = StdRng::from_entropy();
             let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
@@ -518,7 +529,7 @@ impl WispClient {
         });
 
         let shared_rx = shared.clone();
-        let cipher_rx = Aes256Gcm::new(&aes_key);
+        let cipher_rx = Aes256Gcm::new(aes_key);
         tokio::spawn(async move {
             loop {
                 let next_res = tokio::time::timeout(WS_PONG_TIMEOUT, ws_source.next()).await;

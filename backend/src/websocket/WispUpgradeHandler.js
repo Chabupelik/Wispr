@@ -73,17 +73,6 @@ export class WispUpgradeHandler {
 			return;
 		}
 
-		const sigCheck = this.security.verifyWispSignature(
-			token,
-			req.headers["x-wisp-timestamp"],
-			req.headers["x-wisp-signature"],
-		);
-		if (!sigCheck.ok) {
-			console.warn(`[WISP AUTH] ${sigCheck.reason}`);
-			this._reject(socket, "HTTP/1.1 403 Forbidden");
-			return;
-		}
-
 		let decoded;
 		try {
 			decoded = this.security.verifyJwt(token);
@@ -95,18 +84,48 @@ export class WispUpgradeHandler {
 		const userId = decoded.id;
 		const deviceHash = decoded.deviceHash || "unknown";
 
+		let sessionData = null;
 		try {
 			const activeSession = await this.redis.get(`session:${userId}`);
 			if (activeSession) {
-				const sessionData = JSON.parse(activeSession);
-				if (sessionData.deviceHash && sessionData.deviceHash !== deviceHash) {
-					console.warn(`[WISP AUTH] Отклонен сокет для user ${userId}: несовпадение deviceHash`);
-					this._reject(socket, "HTTP/1.1 403 Forbidden");
-					return;
-				}
+				sessionData = JSON.parse(activeSession);
 			}
 		} catch (redisErr) {
 			console.error("[WISP REDIS ERROR]", redisErr);
+		}
+
+		if (!sessionData || !sessionData.wispKey || !sessionData.wispMacKey) {
+			console.warn(`[WISP AUTH] Отклонен сокет для user ${userId}: отсутствует SPAKE2 сессия`);
+			this._reject(socket, "HTTP/1.1 403 Forbidden");
+			return;
+		}
+
+		if (sessionData.deviceHash && sessionData.deviceHash !== deviceHash) {
+			console.warn(`[WISP AUTH] Отклонен сокет для user ${userId}: несовпадение deviceHash`);
+			this._reject(socket, "HTTP/1.1 403 Forbidden");
+			return;
+		}
+
+		const wispMacKey = Buffer.from(sessionData.wispMacKey, "base64");
+		const sigCheck = this.security.verifyWispSignatureWithKey(
+			wispMacKey,
+			token,
+			req.headers["x-wisp-timestamp"],
+			req.headers["x-wisp-signature"],
+		);
+		wispMacKey.fill(0);
+
+		if (!sigCheck.ok) {
+			console.warn(`[WISP AUTH] ${sigCheck.reason}`);
+			this._reject(socket, "HTTP/1.1 403 Forbidden");
+			return;
+		}
+
+		const wispAesKey = Buffer.from(sessionData.wispKey, "base64");
+		if (wispAesKey.length !== 32) {
+			wispAesKey.fill(0);
+			this._reject(socket, "HTTP/1.1 403 Forbidden");
+			return;
 		}
 
 		this.socketRegistry.closeUserSockets(userId);
@@ -124,14 +143,17 @@ export class WispUpgradeHandler {
 				console.error("[WISP DB ERROR]", err);
 			}
 
-			if (socket.destroyed) return;
+			if (socket.destroyed) {
+				wispAesKey.fill(0);
+				return;
+			}
 
 			this.wss.handleUpgrade(req, socket, head, (clientWs) => {
 				socket.setNoDelay(true);
 				socket.setKeepAlive(true, 15000);
 
 				this.trafficService.resetSession(userId);
-				const session = new WispSession(clientWs, this.security.getWispAesKey(), {
+				const session = new WispSession(clientWs, wispAesKey, {
 					telegramId,
 					logService: this.logService,
 					onTraffic: (bytesLen) => this.trafficService.addBytes(userId, bytesLen),
@@ -165,6 +187,7 @@ export class WispUpgradeHandler {
 					cleanedUp = true;
 					clearInterval(pingInterval);
 					session.cleanup();
+					wispAesKey.fill(0);
 					this.trafficService.flushUser(userId);
 					if (this.socketRegistry.isLastSocket(userId, socket)) {
 						this.tunnelService.releaseDomain(userId);
@@ -182,6 +205,7 @@ export class WispUpgradeHandler {
 				session.start();
 			});
 		} catch (e) {
+			wispAesKey.fill(0);
 			console.error("[WISP ROUTE ERROR]", e);
 			try {
 				socket.destroy();

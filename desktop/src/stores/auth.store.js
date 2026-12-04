@@ -211,28 +211,71 @@ export const useAuthStore = defineStore('auth', () => {
 
 
 
-    // Быстрый вход по 6-значному коду из Telegram
+    // Вход через zero-knowledge SPAKE2 обмен по коду из Telegram (id-секрет)
     const loginWithOtp = async (code) => {
         const currentGen = ++authGeneration;
+        let authCode = code;
         try {
             clearMorphTimer();
             transitionPhase.value = 'authenticating';
             await initDeviceId();
             if (currentGen !== authGeneration) return false;
 
-            const { data } = await axios.post(`${getDynamicApiBase()}/api/auth/otp/verify`, {
-                code,
+            const { identity, point } = await invoke('spake2_begin', { code: authCode });
+            authCode = '';
+            if (currentGen !== authGeneration) {
+                await invoke('crypto_clear_session').catch(() => {});
+                return false;
+            }
+
+            const exchangeRes = await axios.post(`${getDynamicApiBase()}/api/auth/exchange`, {
+                identity,
+                point,
                 device_id: deviceId.value,
             });
+            const exchangeData = exchangeRes.data;
+            if (currentGen !== authGeneration || exchangeData?.status !== 'ok') {
+                await invoke('crypto_clear_session').catch(() => {});
+                return false;
+            }
 
-            if (currentGen !== authGeneration) return false;
-            if (data.status !== 'ok') return false;
+            const { proof } = await invoke('spake2_complete', {
+                pointB: exchangeData.point,
+                exchangeId: exchangeData.exchange_id,
+                deviceId: deviceId.value,
+            });
+            if (currentGen !== authGeneration) {
+                await invoke('crypto_clear_session').catch(() => {});
+                return false;
+            }
+
+            const confirmRes = await axios.post(`${getDynamicApiBase()}/api/auth/exchange/confirm`, {
+                exchange_id: exchangeData.exchange_id,
+                proof,
+                device_id: deviceId.value,
+            });
+            const confirmData = confirmRes.data;
+            if (currentGen !== authGeneration || confirmData?.status !== 'ok' || !confirmData?.encrypted_session) {
+                await invoke('crypto_clear_session').catch(() => {});
+                return false;
+            }
+
+            const data = await invoke('spake2_activate_session', {
+                encryptedSession: confirmData.encrypted_session,
+            });
+
+            if (currentGen !== authGeneration) {
+                await invoke('crypto_clear_session').catch(() => {});
+                return false;
+            }
 
             const token = data.accessToken;
             user.value = data.user;
             accessToken.value = token;
             refreshToken.value = data.refreshToken || '';
             axios.defaults.headers.common['Authorization'] = `Bearer ${token}`;
+            const { default: api } = await import('../services/api.js');
+            api.defaults.headers.common['Authorization'] = `Bearer ${token}`;
 
             transitionPhase.value = 'connecting';
 
@@ -257,6 +300,7 @@ export const useAuthStore = defineStore('auth', () => {
 
             if (currentGen !== authGeneration) {
                 await invoke('stop_tunnel').catch(() => {});
+                await invoke('crypto_clear_session').catch(() => {});
                 return false;
             }
 
@@ -285,7 +329,9 @@ export const useAuthStore = defineStore('auth', () => {
 
             return true;
         } catch (error) {
-            console.error('Ошибка входа по OTP:', error);
+            authCode = '';
+            console.error('Ошибка входа через SPAKE2:', error);
+            await invoke('crypto_clear_session').catch(() => {});
             if (currentGen === authGeneration) {
                 clearMorphTimer();
                 transitionPhase.value = 'idle';
@@ -328,12 +374,17 @@ export const useAuthStore = defineStore('auth', () => {
             unlistenTunnelAuth = null;
         }
         delete axios.defaults.headers.common['Authorization'];
+        try {
+            const { default: api } = await import('../services/api.js');
+            delete api.defaults.headers.common['Authorization'];
+        } catch {}
 
         try {
             await Promise.all([
                 invoke('native_exit_fullscreen_if_active').catch(() => {}),
                 invoke('native_close_all_tabs').catch((e) => console.error('native_close_all_tabs error:', e)),
                 invoke('stop_tunnel').catch((e) => console.error('stop_tunnel error:', e)),
+                invoke('crypto_clear_session').catch(() => {}),
             ]);
         } finally {
             const browserStore = useBrowserStore();

@@ -38,6 +38,11 @@ parking_lot = "0.12"
 aes-gcm = "0.10"
 pbkdf2 = { version = "0.12", features = ["simple"] }
 sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+spake2 = "0.4"
+zeroize = { version = "1.8", features = ["derive"] }
+subtle = "2.6"
 rand = "0.8"
 base64 = "0.22"
 

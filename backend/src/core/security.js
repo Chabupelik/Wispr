@@ -2,22 +2,11 @@ import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
 
 /**
- * Cryptographic helpers for JWT auth, HWID hashing, WISP signatures, and payload AES-GCM.
+ * Cryptographic helpers for JWT auth, HWID hashing, per-session WISP HMACs, and AES-256-GCM.
  */
 export class SecurityService {
 	constructor(settings) {
 		this.settings = settings;
-		this._cachedWispKey = null;
-	}
-
-	getWispAesKey() {
-		if (!this._cachedWispKey) {
-			this._cachedWispKey = crypto
-				.createHash("sha256")
-				.update(this.settings.wispSalt || "")
-				.digest();
-		}
-		return this._cachedWispKey;
 	}
 
 	hashDeviceId(deviceId) {
@@ -53,8 +42,8 @@ export class SecurityService {
 		});
 	}
 
-	verifyJwt(token) {
-		return jwt.verify(token, this.settings.jwtSecret);
+	verifyJwt(token, options = undefined) {
+		return jwt.verify(token, this.settings.jwtSecret, options);
 	}
 
 	isValidBotToken(token) {
@@ -68,7 +57,10 @@ export class SecurityService {
 		}
 	}
 
-	verifyWispSignature(token, timestampHeader, signatureHeader) {
+	verifyWispSignatureWithKey(wispMacKey, token, timestampHeader, signatureHeader) {
+		if (!wispMacKey || !Buffer.isBuffer(wispMacKey) || wispMacKey.length !== 32) {
+			return { ok: false, reason: "Отсутствует сессионный ключ WISP" };
+		}
 		if (!timestampHeader || !signatureHeader) {
 			return { ok: false, reason: "Отсутствует подпись или timestamp" };
 		}
@@ -81,8 +73,8 @@ export class SecurityService {
 		}
 
 		const expectedSignature = crypto
-			.createHash("sha256")
-			.update(String(token) + String(timestampHeader) + this.settings.wispSalt)
+			.createHmac("sha256", wispMacKey)
+			.update(`${token}:${timestampHeader}`)
 			.digest("hex");
 
 		if (
@@ -105,7 +97,10 @@ export class SecurityService {
 		}
 	}
 
-	decryptPayloadBuffer(rawBody) {
+	decryptPayloadBufferWithKey(aesKey, rawBody) {
+		if (!aesKey || !Buffer.isBuffer(aesKey) || aesKey.length !== 32) {
+			throw new Error("Invalid AES-256-GCM key");
+		}
 		let data = rawBody;
 		if (typeof data === "string") {
 			data = Buffer.from(data, "utf-8");
@@ -117,15 +112,18 @@ export class SecurityService {
 		const authTag = data.subarray(data.length - 16);
 		const ciphertext = data.subarray(12, data.length - 16);
 
-		const decipher = crypto.createDecipheriv("aes-256-gcm", this.getWispAesKey(), iv);
+		const decipher = crypto.createDecipheriv("aes-256-gcm", aesKey, iv);
 		decipher.setAuthTag(authTag);
 		const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 		return JSON.parse(plaintext.toString("utf-8"));
 	}
 
-	encryptPayload(payload) {
+	encryptPayloadWithKey(aesKey, payload) {
+		if (!aesKey || !Buffer.isBuffer(aesKey) || aesKey.length !== 32) {
+			throw new Error("Invalid AES-256-GCM key");
+		}
 		const iv = crypto.randomBytes(12);
-		const cipher = crypto.createCipheriv("aes-256-gcm", this.getWispAesKey(), iv);
+		const cipher = crypto.createCipheriv("aes-256-gcm", aesKey, iv);
 		const dataToEncrypt = typeof payload === "string" ? payload : JSON.stringify(payload);
 		const ciphertext = Buffer.concat([
 			cipher.update(Buffer.from(dataToEncrypt, "utf-8")),

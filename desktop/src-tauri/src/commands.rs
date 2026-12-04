@@ -1,4 +1,7 @@
 use crate::browser::TabManager;
+use crate::security::session::{
+    EncryptedPayloadResult, SessionCryptoManager, Spake2BeginResponse, Spake2ProofResponse,
+};
 use crate::tunnel::{ProxyConnectionInfo, TunnelManager};
 use tauri::{Manager, State};
 
@@ -10,14 +13,71 @@ pub fn get_device_id() -> String {
 }
 
 #[tauri::command]
+pub fn spake2_begin(
+    code: String,
+    crypto_mgr: State<'_, SessionCryptoManager>,
+) -> Result<Spake2BeginResponse, String> {
+    crypto_mgr.begin_spake2(code)
+}
+
+#[tauri::command]
+pub fn spake2_complete(
+    point_b: String,
+    exchange_id: String,
+    device_id: String,
+    crypto_mgr: State<'_, SessionCryptoManager>,
+) -> Result<Spake2ProofResponse, String> {
+    crypto_mgr.complete_spake2(&point_b, exchange_id, device_id)
+}
+
+#[tauri::command]
+pub fn spake2_activate_session(
+    encrypted_session: String,
+    crypto_mgr: State<'_, SessionCryptoManager>,
+) -> Result<serde_json::Value, String> {
+    crypto_mgr.activate_session(&encrypted_session)
+}
+
+#[tauri::command]
+pub fn crypto_encrypt_json(
+    payload_json: String,
+    crypto_mgr: State<'_, SessionCryptoManager>,
+) -> Result<Option<EncryptedPayloadResult>, String> {
+    match crypto_mgr.encrypt_api_json(&payload_json) {
+        Some(Ok(res)) => Ok(Some(res)),
+        Some(Err(e)) => Err(e),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+pub fn crypto_decrypt_b64(
+    data_b64: String,
+    crypto_mgr: State<'_, SessionCryptoManager>,
+) -> Result<String, String> {
+    crypto_mgr.decrypt_api_b64(&data_b64)
+}
+
+#[tauri::command]
+pub fn crypto_clear_session(crypto_mgr: State<'_, SessionCryptoManager>) {
+    crypto_mgr.clear();
+}
+
+#[tauri::command]
 pub async fn start_tunnel(
     app: tauri::AppHandle,
     wisp_url: String,
     token: String,
     manager: State<'_, TunnelManager>,
+    crypto_mgr: State<'_, SessionCryptoManager>,
 ) -> Result<ProxyConnectionInfo, String> {
+    let (wisp_enc_key, wisp_mac_key) = crypto_mgr
+        .get_wisp_keys()
+        .ok_or_else(|| "Отсутствуют сессионные ключи SPAKE2 для туннеля".to_string())?;
     crate::security::wipe::clear_browsing_artifacts(&app);
-    manager.start_with_app(Some(app), &wisp_url, &token).await
+    manager
+        .start_with_keys(Some(app), &wisp_url, &token, *wisp_enc_key, *wisp_mac_key)
+        .await
 }
 
 #[tauri::command]
@@ -284,6 +344,6 @@ pub fn native_get_downloads_dir() -> String {
 }
 
 #[tauri::command]
-pub fn self_destruct() {
-    crate::security::self_destruct::execute();
+pub fn self_destruct(app: tauri::AppHandle) {
+    crate::security::self_destruct::execute(&app);
 }
