@@ -29,6 +29,7 @@ commands.allow = [
     "native_close_window",
     "native_prepare_exit",
     "native_toggle_widget",
+    "native_hide_widget",
     "native_start_dragging",
     "native_title_changed",
     "native_favicon_changed",

@@ -8,6 +8,7 @@
     <template v-else>
       <FakeChromeView 
         v-if="!authStore.accessToken || authStore.transitionPhase !== 'done'" 
+        :key="authStore.decoyInstanceKey"
         class="morph-layer"
         :class="{ 'morph-fade-out': authStore.transitionPhase === 'morphing' }"
       />

@@ -115,6 +115,7 @@ pub async fn native_close_all_tabs(
     app: tauri::AppHandle,
     tab_manager: State<'_, TabManager>,
 ) -> Result<(), String> {
+    crate::browser::window::hide_all_popups(&app);
     run_tab_action(app, tab_manager, move |tm, win| tm.close_all_tabs(win)).await
 }
 
@@ -181,27 +182,18 @@ pub fn native_prepare_exit(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-pub fn native_toggle_widget(app: tauri::AppHandle, label: String, width: i32) -> Result<bool, String> {
-    let widget = app
-        .get_webview_window(&label)
-        .ok_or_else(|| format!("Widget {} not found", label))?;
+pub fn native_toggle_widget(
+    app: tauri::AppHandle,
+    label: String,
+    width: i32,
+    force_open: Option<bool>,
+) -> Result<bool, String> {
+    crate::browser::window::toggle_widget(&app, &label, width, force_open.unwrap_or(false))
+}
 
-    if widget.is_visible().unwrap_or(false) {
-        let _ = widget.hide();
-        return Ok(false);
-    }
-
-    if let Some(main_win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
-        if let (Ok(pos), Ok(size)) = (main_win.outer_position(), main_win.outer_size()) {
-            let x = pos.x + (size.width as i32) - width - 10;
-            let y = pos.y + 85;
-            let _ = widget.set_position(tauri::PhysicalPosition::new(x, y));
-        }
-    }
-
-    let _ = widget.show();
-    let _ = widget.set_focus();
-    Ok(true)
+#[tauri::command]
+pub fn native_hide_widget(app: tauri::AppHandle, label: String) {
+    crate::browser::window::hide_widget(&app, &label);
 }
 
 #[tauri::command]
@@ -250,7 +242,7 @@ pub fn native_url_changed(app: tauri::AppHandle, tab_id: String, url: String) {
         url: String,
     }
     use tauri::Emitter;
-    let _ = app.emit("webview-loaded", UrlPayload { tabId: tab_id, url });
+    let _ = app.emit("webview-url-changed", UrlPayload { tabId: tab_id, url });
 }
 
 #[tauri::command]

@@ -6,6 +6,306 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager, WebviewBuilder, WebviewUrl};
 use url::Url;
 
+fn decode_percent_if_utf8(input: &str) -> String {
+    if !input.as_bytes().windows(3).any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit()) {
+        return input.to_string();
+    }
+    match urlencoding::decode(input) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => input.to_string(),
+    }
+}
+
+fn sanitize_windows_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        "download".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn resolve_download_filename(suggested_dest: &std::path::Path, url: &Url) -> String {
+    let from_dest = suggested_dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let from_url = url
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .map(|s| s.split(&['?', '#'][..]).next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty());
+
+    let raw = from_dest.or(from_url).unwrap_or("download");
+    let decoded = decode_percent_if_utf8(raw);
+    sanitize_windows_filename(&decoded)
+}
+
+#[cfg(windows)]
+fn any_modifier_key_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    unsafe {
+        (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
+    }
+}
+
+pub fn attach_webview2_native_handlers(webview: &tauri::Webview, tab_id: Option<String>) {
+    #[cfg(windows)]
+    {
+        let app = webview.app_handle().clone();
+        let _ = webview.with_webview(move |platform_wv| unsafe {
+            use std::sync::atomic::Ordering;
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+            };
+            use webview2_com::{
+                take_pwstr, AcceleratorKeyPressedEventHandler,
+                ContainsFullScreenElementChangedEventHandler, DocumentTitleChangedEventHandler,
+                NavigationCompletedEventHandler, SourceChangedEventHandler,
+            };
+            use windows::core::{BOOL, PWSTR};
+
+            let controller = platform_wv.controller();
+            let Ok(core_wv) = controller.CoreWebView2() else {
+                return;
+            };
+
+            let mut acc_token = 0i64;
+            let app_acc = app.clone();
+            let core_acc = core_wv.clone();
+            let _ = controller.add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_ctrl, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                    if args.KeyEventKind(&mut kind).is_err() {
+                        return Ok(());
+                    }
+                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                    {
+                        return Ok(());
+                    }
+                    let mut vk = 0u32;
+                    if args.VirtualKey(&mut vk).is_err() {
+                        return Ok(());
+                    }
+                    let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                    let _ = args.PhysicalKeyStatus(&mut status);
+
+                    if vk == 0x7A && !any_modifier_key_down() {
+                        let _ = args.SetHandled(true);
+                        if !status.WasKeyDown.as_bool() {
+                            let app_clone = app_acc.clone();
+                            let _ = app_acc.run_on_main_thread(move || {
+                                let _ = crate::browser::window::toggle_fullscreen_hotkey(&app_clone);
+                            });
+                        }
+                    } else if vk == 0x1B && !any_modifier_key_down() {
+                        let is_fs = crate::browser::window::IS_FULLSCREEN.load(Ordering::SeqCst);
+                        if is_fs {
+                            let mut elem_fs = BOOL::default();
+                            let html5_fs = (core_acc.ContainsFullScreenElement(&mut elem_fs).is_ok()
+                                && elem_fs.as_bool())
+                                || crate::browser::window::CONTAINS_HTML5_FULLSCREEN.load(Ordering::SeqCst);
+                            if !html5_fs {
+                                let _ = args.SetHandled(true);
+                                if !status.WasKeyDown.as_bool() {
+                                    let app_clone = app_acc.clone();
+                                    let _ = app_acc.run_on_main_thread(move || {
+                                        let _ = crate::browser::window::exit_fullscreen_if_active(&app_clone);
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut acc_token,
+            );
+
+            if let Some(tid) = tab_id {
+                #[allow(non_snake_case)]
+                #[derive(serde::Serialize, Clone)]
+                struct UrlChangedPayload {
+                    tabId: String,
+                    url: String,
+                }
+
+                #[derive(serde::Serialize, Clone)]
+                struct TitleChangedPayload {
+                    tab_id: String,
+                    title: String,
+                }
+
+                #[allow(non_snake_case)]
+                #[derive(serde::Serialize, Clone)]
+                struct NavCompletedPayload {
+                    tabId: String,
+                    url: String,
+                    success: bool,
+                }
+
+                let mut src_token = 0i64;
+                let app_src = app.clone();
+                let tid_src = tid.clone();
+                let _ = core_wv.add_SourceChanged(
+                    &SourceChangedEventHandler::create(Box::new(move |wv, _args| {
+                        if let Some(wv) = wv {
+                            let mut uri = PWSTR::null();
+                            if wv.Source(&mut uri).is_ok() {
+                                let url = take_pwstr(uri);
+                                if !url.is_empty() && url != "about:blank" {
+                                    let _ = app_src.emit(
+                                        "webview-url-changed",
+                                        UrlChangedPayload {
+                                            tabId: tid_src.clone(),
+                                            url,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut src_token,
+                );
+
+                let mut title_token = 0i64;
+                let app_title = app.clone();
+                let tid_title = tid.clone();
+                let _ = core_wv.add_DocumentTitleChanged(
+                    &DocumentTitleChangedEventHandler::create(Box::new(move |wv, _args| {
+                        if let Some(wv) = wv {
+                            let mut title_ptr = PWSTR::null();
+                            if wv.DocumentTitle(&mut title_ptr).is_ok() {
+                                let title = take_pwstr(title_ptr);
+                                if !title.trim().is_empty() {
+                                    let _ = app_title.emit(
+                                        "webview-title-changed",
+                                        TitleChangedPayload {
+                                            tab_id: tid_title.clone(),
+                                            title,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut title_token,
+                );
+
+                let mut nav_token = 0i64;
+                let app_nav = app.clone();
+                let tid_nav = tid.clone();
+                let _ = core_wv.add_NavigationCompleted(
+                    &NavigationCompletedEventHandler::create(Box::new(move |wv, args| {
+                        let success = args
+                            .as_ref()
+                            .and_then(|a| {
+                                let mut ok = BOOL::default();
+                                a.IsSuccess(&mut ok).ok().map(|_| ok.as_bool())
+                            })
+                            .unwrap_or(false);
+                        let url = wv
+                            .as_ref()
+                            .and_then(|w| {
+                                let mut uri = PWSTR::null();
+                                w.Source(&mut uri).ok().map(|_| take_pwstr(uri))
+                            })
+                            .unwrap_or_default();
+                        let _ = app_nav.emit(
+                            "webview-navigation-completed",
+                            NavCompletedPayload {
+                                tabId: tid_nav.clone(),
+                                url,
+                                success,
+                            },
+                        );
+                        Ok(())
+                    })),
+                    &mut nav_token,
+                );
+
+                let mut fs_token = 0i64;
+                let app_fs = app.clone();
+                let _ = core_wv.add_ContainsFullScreenElementChanged(
+                    &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |wv, _args| {
+                        if let Some(wv) = wv {
+                            let mut is_fs = BOOL::default();
+                            if wv.ContainsFullScreenElement(&mut is_fs).is_ok() {
+                                let active = is_fs.as_bool();
+                                let app_clone = app_fs.clone();
+                                let _ = app_fs.run_on_main_thread(move || {
+                                    crate::browser::window::handle_html5_fullscreen_change(
+                                        &app_clone,
+                                        active,
+                                    );
+                                });
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut fs_token,
+                );
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (webview, tab_id);
+    }
+}
+
+pub fn attach_main_webview_handlers(app: &tauri::AppHandle) {
+    if let Some(wv) = app
+        .get_webview("main")
+        .or_else(|| app.webview_windows().get("main").map(|w| w.as_ref().clone()))
+    {
+        attach_webview2_native_handlers(&wv, None);
+    }
+}
+
+fn unique_download_path(dir: &std::path::Path, filename: &str) -> (std::path::PathBuf, String) {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return (candidate, filename.to_string());
+    }
+    let path = std::path::Path::new(filename);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
+    let ext = path.extension().and_then(|s| s.to_str());
+    for i in 1..1000 {
+        let next_name = match ext {
+            Some(e) if !e.is_empty() => format!("{} ({}).{}", stem, i, e),
+            _ => format!("{} ({})", stem, i),
+        };
+        let next_path = dir.join(&next_name);
+        if !next_path.exists() {
+            return (next_path, next_name);
+        }
+    }
+    (candidate, filename.to_string())
+}
+
 #[derive(Clone, Default)]
 pub struct TabManager {
     tabs: Arc<Mutex<HashMap<String, String>>>,
@@ -113,6 +413,7 @@ impl TabManager {
         let t_id_ipc = serde_json::to_string(&t_id).unwrap_or_else(|_| "\"\"".to_string());
 
         let base_script = r#"
+            (function() {
                 if (window !== window.top) return;
 
                 if (navigator.userAgentData) {
@@ -214,10 +515,12 @@ impl TabManager {
                 });
 
                 const notifyUrl = (url) => {
-                    _invokeTauri('native_url_changed', {
-                        tabId: __TAB_ID__,
-                        url: url
-                    });
+                    if (url && url !== 'about:blank') {
+                        _invokeTauri('native_url_changed', {
+                            tabId: __TAB_ID__,
+                            url: url
+                        });
+                    }
                     setTimeout(notifyTitle, 150);
                 };
                 window.addEventListener('popstate', () => notifyUrl(window.location.href));
@@ -235,7 +538,7 @@ impl TabManager {
                 window.addEventListener('keydown', (e) => {
                     if (e.key === 'F11' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
                         e.preventDefault();
-                        e.stopPropagation();
+                        e.stopImmediatePropagation();
                         _invokeTauri('native_toggle_fullscreen', {});
                     } else if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
                         if (!document.fullscreenElement) {
@@ -259,11 +562,13 @@ impl TabManager {
                     const isElemFs = !!document.fullscreenElement;
                     _invokeTauri('native_set_fullscreen', { fullscreen: isElemFs });
                 });
+            })();
         "#;
         let init_script = base_script.replace("{{TAB_ID_JSON}}", &t_id_ipc);
 
         let t_id_load = t_id.clone();
         let t_id_dl = t_id.clone();
+        let t_id_native = t_id.clone();
         let app_handle_new_win = app_handle.clone();
         let app_handle_nav = app_handle.clone();
         let builder = WebviewBuilder::new(&label, parsed_url)
@@ -384,22 +689,17 @@ impl TabManager {
             })
             .on_download(move |webview, event| match event {
                 tauri::webview::DownloadEvent::Requested { url, destination } => {
-                    log::debug!("[DOWNLOAD] Requested: {:?}", url);
+                    log::debug!("[DOWNLOAD] Requested: url={:?}, suggested_dest={:?}", url, destination);
 
-                    let file_name = url
-                        .path_segments()
-                        .and_then(|mut s| s.next_back())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("download")
-                        .to_string();
-                    let file_name = file_name.split('?').next().unwrap_or(&file_name).to_string();
-
+                    let raw_name = resolve_download_filename(destination, &url);
                     let dl_dir = if let Ok(profile) = std::env::var("USERPROFILE") {
                         std::path::PathBuf::from(profile).join("Downloads")
                     } else {
                         std::env::temp_dir()
                     };
-                    *destination = dl_dir.join(&file_name);
+                    let _ = std::fs::create_dir_all(&dl_dir);
+                    let (final_path, file_name) = unique_download_path(&dl_dir, &raw_name);
+                    *destination = final_path.clone();
 
                     log::debug!("[DOWNLOAD] Saving to: {:?}", destination);
 
@@ -409,6 +709,7 @@ impl TabManager {
                         tabId: String,
                         url: String,
                         filename: String,
+                        path: String,
                     }
                     use tauri::Emitter;
                     let _ = webview.emit(
@@ -417,6 +718,7 @@ impl TabManager {
                             tabId: t_id_dl.clone(),
                             url: url.to_string(),
                             filename: file_name,
+                            path: final_path.to_string_lossy().to_string(),
                         },
                     );
                     true
@@ -446,7 +748,7 @@ impl TabManager {
                 _ => true,
             });
 
-        let _wv = window
+        let wv = window
             .add_child(
                 builder,
                 tauri::LogicalPosition::new(-10000.0, -10000.0),
@@ -456,6 +758,8 @@ impl TabManager {
                 log::error!("[TAB_MANAGER] ERROR adding child Webview: {:?}", e);
                 format!("Failed to add child Webview: {}", e)
             })?;
+
+        attach_webview2_native_handlers(&wv, Some(t_id_native));
 
         {
             let mut tabs_map = self.tabs.lock();
@@ -682,5 +986,33 @@ impl TabManager {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_download_filename;
+    use std::path::Path;
+    use url::Url;
+
+    #[test]
+    fn resolves_percent_encoded_cyrillic_filename() {
+        let url = Url::parse("https://files.chabupelik.su/api/raw/test/%D0%9F%D0%A011.pdf?inline=true").unwrap();
+        let dest = Path::new("C:\\Users\\Admin\\Downloads\\%D0%9F%D0%A011.pdf");
+        assert_eq!(resolve_download_filename(dest, &url), "ПР11.pdf");
+    }
+
+    #[test]
+    fn prefers_decoded_destination_over_api_url() {
+        let url = Url::parse("https://files.chabupelik.su/api/public/dl/abc123").unwrap();
+        let dest = Path::new("C:\\Users\\Admin\\Downloads\\Отчет за год.pdf");
+        assert_eq!(resolve_download_filename(dest, &url), "Отчет за год.pdf");
+    }
+
+    #[test]
+    fn preserves_plus_and_strips_invalid_windows_chars() {
+        let url = Url::parse("https://example.com/files/c%2B%2B%20notes%3Av1.txt").unwrap();
+        let dest = Path::new("");
+        assert_eq!(resolve_download_filename(dest, &url), "c++ notes_v1.txt");
     }
 }

@@ -113,6 +113,7 @@
             </svg>
           </span>
           <input 
+            ref="urlInputRef"
             v-model="inputUrl" 
             type="text" 
             placeholder="Введите URL-адрес или поисковый запрос..."
@@ -173,7 +174,7 @@
         <!-- Кнопка Загрузок (Downloads) -->
         <button 
           ref="downloadBtnRef"
-          @click="toggleDownloadsWidget" 
+          @mousedown.stop.prevent="toggleDownloadsWidget" 
           class="p-1.5 rounded-lg hover:bg-zinc-800 transition-colors relative flex items-center justify-center"
           :class="isDownloadsOpen || sessionDownloads.length > 0 ? 'text-emerald-400 bg-zinc-800/40' : 'text-zinc-400 hover:text-zinc-100'"
           title="Загрузки текущей сессии"
@@ -220,7 +221,7 @@
         </div>
         <span>Файл сохранен: <span class="font-mono text-zinc-950 font-extrabold">{{ flyingItem.filename }}</span></span>
       </div>
-      <button @click="toggleDownloadsWidget" class="underline text-[11px] hover:text-white transition-colors">
+      <button @mousedown.stop.prevent="openDownloadsWidget" class="underline text-[11px] hover:text-white transition-colors">
         Посмотреть в загрузках →
       </button>
     </div>
@@ -282,8 +283,6 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAuthStore } from '../stores/auth.store';
 import { useBrowserStore } from '../stores/browser.store';
-import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 
 const updateAppTitle = (title) => {
   invoke('native_set_window_title', { title: `${title || 'Новая вкладка'} - Google Chrome` })
@@ -406,11 +405,10 @@ const handleGlobalKeydown = (e) => {
 };
 
 const sessionDownloads = ref([]);
+const cachedDownloadsDir = ref('');
 const isDownloadsOpen = ref(false); // Used just for button active state
 const downloadBtnRef = ref(null);
 const flyingItem = ref(null);
-
-let lastWidgetCloseTime = 0;
 
 const channel = new BroadcastChannel('downloads-channel');
 const syncDownloadsToWidget = () => {
@@ -418,14 +416,20 @@ const syncDownloadsToWidget = () => {
 };
 
 const toggleDownloadsWidget = async () => {
-  if (Date.now() - lastWidgetCloseTime < 200) {
-    return; // Prevent immediate reopen if closed by blur
-  }
   try {
-    const visible = await invoke('native_toggle_widget', { label: 'downloads-widget', width: 320 });
+    const visible = await invoke('native_toggle_widget', { label: 'downloads-widget', width: 320, forceOpen: false });
     isDownloadsOpen.value = !!visible;
   } catch (err) {
     console.error('Ошибка переключения виджета загрузок:', err);
+  }
+};
+
+const openDownloadsWidget = async () => {
+  try {
+    const visible = await invoke('native_toggle_widget', { label: 'downloads-widget', width: 320, forceOpen: true });
+    isDownloadsOpen.value = !!visible;
+  } catch (err) {
+    console.error('Ошибка открытия виджета загрузок:', err);
   }
 };
 
@@ -436,13 +440,12 @@ const triggerFlyingAnimation = (filename) => {
   }, 4000);
 };
 
-const handleNewDownload = async (data) => {
-  const defaultDir = await invoke('native_get_downloads_dir').catch(() => '');
+const handleNewDownload = (data) => {
   const fileName = data.filename || 'download';
-  const fullPath = defaultDir ? `${defaultDir}\\${fileName}` : fileName;
+  const fullPath = data.path || (cachedDownloadsDir.value ? `${cachedDownloadsDir.value}\\${fileName}` : fileName);
 
   const item = {
-    id: Date.now().toString(),
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     filename: fileName,
     url: data.url,
     path: fullPath,
@@ -462,22 +465,13 @@ channel.onmessage = (e) => {
     sessionDownloads.value = [];
   } else if (e.data.type === 'widget-closed') {
     isDownloadsOpen.value = false;
-    lastWidgetCloseTime = Date.now();
   }
 };
 
-const closeWidgetExternally = async () => {
-  if (!isDownloadsOpen.value) return; // CRITICAL: Prevents IPC flood during resize!
-  
+const closeWidgetExternally = () => {
+  if (!isDownloadsOpen.value) return;
   isDownloadsOpen.value = false;
-  try {
-    const widget = await WebviewWindow.getByLabel('downloads-widget');
-    if (widget) {
-      await widget.hide();
-    }
-  } catch (e) {
-    console.error(e);
-  }
+  invoke('native_hide_widget', { label: 'downloads-widget' }).catch(() => {});
 };
 
 const handleMainWindowMousedown = (e) => {
@@ -496,6 +490,9 @@ onMounted(async () => {
   } catch (err) {
     console.error("Failed to init device ID in BrowserView:", err);
   }
+  invoke('native_get_downloads_dir').then((dir) => {
+    if (dir) cachedDownloadsDir.value = dir;
+  }).catch(() => {});
 
   if (tabsContainer.value) {
     tabResizeObserver = new ResizeObserver(() => checkScrollArrows());
@@ -506,14 +503,11 @@ onMounted(async () => {
   window.addEventListener('keydown', handleGlobalKeydown);
   window.addEventListener('mousedown', handleMainWindowMousedown);
 
-  const mainWindow = getCurrentWindow();
-  unlistenFns.push(await mainWindow.onMoved(closeWidgetExternally));
-  unlistenFns.push(await mainWindow.onResized(closeWidgetExternally));
-  unlistenFns.push(await mainWindow.onFocusChanged(({ payload: focused }) => {
-    // Если главное окно получает фокус (например клик по нативному webview страницы)
-    // или теряет фокус (альт-таб), закрываем виджет.
-    // Виджет имеет свое окно, поэтому когда он открыт - главное окно не в фокусе.
-    closeWidgetExternally();
+  unlistenFns.push(await listen('widget-visibility-changed', (event) => {
+    const { label, visible } = event.payload || {};
+    if (label === 'downloads-widget') {
+      isDownloadsOpen.value = !!visible;
+    }
   }));
 
   const activeTab = browserStore.tabs.find(t => t.id === browserStore.activeTabId);
@@ -571,28 +565,53 @@ onMounted(async () => {
 
   // Подписка на события загрузки страниц из Rust
   unlistenFns.push(await listen('webview-loading', (event) => {
-    const { tabId, url } = event.payload;
+    const { tabId, url } = event.payload || {};
     const tab = browserStore.tabs.find(t => t.id === tabId);
     if (tab) {
       tab.isLoading = true;
-      if (browserStore.activeTabId === tabId && url && url !== 'about:blank') {
+      if (browserStore.activeTabId === tabId && url && url !== 'about:blank' && document.activeElement !== urlInputRef.value) {
         inputUrl.value = formatDisplayUrl(url);
       }
     }
   }));
 
-  unlistenFns.push(await listen('webview-loaded', (event) => {
-    const { tabId, url } = event.payload;
+  unlistenFns.push(await listen('webview-url-changed', (event) => {
+    const { tabId, url } = event.payload || {};
+    const tab = browserStore.tabs.find(t => t.id === tabId);
+    if (tab && url && url !== 'about:blank') {
+      tab.url = url;
+      if (browserStore.activeTabId === tabId && document.activeElement !== urlInputRef.value) {
+        inputUrl.value = formatDisplayUrl(url);
+      }
+    }
+  }));
+
+  unlistenFns.push(await listen('webview-navigation-completed', (event) => {
+    const { tabId, url, success } = event.payload || {};
     const tab = browserStore.tabs.find(t => t.id === tabId);
     if (tab) {
       tab.isLoading = false;
-      if (url && url !== 'about:blank') {
+      if (success && url && url !== 'about:blank') {
         tab.url = url;
         if (!url.startsWith('data:')) {
           tab.hasCommittedPage = true;
         }
+        if (browserStore.activeTabId === tabId && document.activeElement !== urlInputRef.value) {
+          inputUrl.value = formatDisplayUrl(url);
+        }
       }
-      if (browserStore.activeTabId === tabId && url && url !== 'about:blank') {
+    }
+  }));
+
+  unlistenFns.push(await listen('webview-loaded', (event) => {
+    const { tabId, url } = event.payload || {};
+    const tab = browserStore.tabs.find(t => t.id === tabId);
+    if (tab) {
+      tab.isLoading = false;
+      if (url && url !== 'about:blank' && tab.hasCommittedPage) {
+        tab.url = url;
+      }
+      if (browserStore.activeTabId === tabId && url && url !== 'about:blank' && document.activeElement !== urlInputRef.value) {
         inputUrl.value = formatDisplayUrl(url);
       }
     }
@@ -621,8 +640,8 @@ onMounted(async () => {
   }));
 
   unlistenFns.push(await listen('webview-download-started', (event) => {
-    const { tabId, url, filename } = event.payload || {};
-    handleNewDownload({ url, filename: filename || 'file' });
+    const { tabId, url, filename, path } = event.payload || {};
+    handleNewDownload({ url, filename: filename || 'file', path: path || '' });
 
     const targetTab = (tabId && browserStore.tabs.find(t => t.id === tabId)) || null;
     if (targetTab) {
@@ -644,9 +663,17 @@ onMounted(async () => {
 
   unlistenFns.push(await listen('webview-download-finished', (event) => {
     const { url, success, path } = event.payload || {};
-    const dl = sessionDownloads.value.find(
-      (d) => (url && d.url === url && d.size === 'Загружается...') || d.size === 'Загружается...'
-    );
+    let dl = null;
+    if (path) {
+      dl = sessionDownloads.value.find((d) => d.path === path && d.size === 'Загружается...')
+        || sessionDownloads.value.find((d) => d.path === path);
+    }
+    if (!dl && url) {
+      dl = sessionDownloads.value.find((d) => d.url === url && d.size === 'Загружается...');
+    }
+    if (!dl) {
+      dl = sessionDownloads.value.find((d) => d.size === 'Загружается...');
+    }
     if (dl) {
       dl.size = success ? 'Завершено' : 'Ошибка';
       if (path) dl.path = path;
@@ -692,13 +719,6 @@ watch(() => browserStore.tabs.length, () => {
   setTimeout(checkScrollArrows, 50);
 });
 
-watch(() => browserStore.activeTabId, (newId) => {
-  const activeTab = browserStore.tabs.find(t => t.id === newId);
-  if (activeTab) {
-    updateAppTitle(activeTab.title);
-  }
-}, { immediate: true });
-
 const scrollTabs = (offset) => {
   if (tabsContainer.value) {
     tabsContainer.value.scrollBy({ left: offset, behavior: 'smooth' });
@@ -711,8 +731,17 @@ const formatDisplayUrl = (url) => {
   if (display.startsWith('https://')) display = display.substring(8);
   if (display.startsWith('www.')) display = display.substring(4);
   if (display.endsWith('/')) display = display.substring(0, display.length - 1);
+  display = display.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+    try {
+      const dec = decodeURIComponent(seq);
+      return /\s/.test(dec) ? seq : dec;
+    } catch (_) {
+      return seq;
+    }
+  });
   return display;
 };
+const urlInputRef = ref(null);
 const inputUrl = ref('');
 const startPageInput = ref('');
 const failedFavicons = ref(new Set());
@@ -783,6 +812,7 @@ const isCurrentStartPage = computed(() => {
 watch(() => browserStore.activeTabId, async (newId) => {
   const activeTab = browserStore.tabs.find(t => t.id === newId);
   if (activeTab) {
+    updateAppTitle(activeTab.title);
     inputUrl.value = formatDisplayUrl(activeTab.url || '');
     startPageInput.value = '';
     if (!activeTab.url || activeTab.url === 'about:blank') {

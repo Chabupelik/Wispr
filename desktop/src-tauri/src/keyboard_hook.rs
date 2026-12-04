@@ -15,6 +15,8 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 static F11_SWALLOWED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static ESCAPE_SWALLOWED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
 const VK_SHIFT: i32 = 0x10;
@@ -27,11 +29,15 @@ const VK_LWIN: i32 = 0x5B;
 #[cfg(windows)]
 const VK_RWIN: i32 = 0x5C;
 #[cfg(windows)]
+const VK_ESCAPE: u32 = 0x1B;
+#[cfg(windows)]
 const VK_F11: u32 = 0x7A;
 #[cfg(windows)]
 const WM_KEYDOWN: usize = 0x0100;
 #[cfg(windows)]
 const WM_KEYUP: usize = 0x0101;
+#[cfg(windows)]
+const WM_SYSKEYDOWN: usize = 0x0104;
 #[cfg(windows)]
 const WM_SYSKEYUP: usize = 0x0105;
 
@@ -77,6 +83,7 @@ extern "system" {
     fn IsChild(h_wnd_parent: isize, h_wnd: isize) -> i32;
     fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
     fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn GetLastError() -> u32;
     fn GetMessageW(lp_msg: *mut MSG, h_wnd: isize, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
     fn TranslateMessage(lp_msg: *const MSG) -> i32;
     fn DispatchMessageW(lp_msg: *const MSG) -> isize;
@@ -163,7 +170,7 @@ unsafe extern "system" fn hook_proc(n_code: i32, w_param: usize, l_param: isize)
                 if F11_SWALLOWED.swap(false, Ordering::SeqCst) {
                     return 1;
                 }
-            } else if w_param == WM_KEYDOWN && !any_modifier_down() {
+            } else if (w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN) && !any_modifier_down() {
                 let fg_hwnd = GetForegroundWindow();
                 if is_our_app(fg_hwnd) {
                     let already_held = F11_SWALLOWED.swap(true, Ordering::SeqCst);
@@ -171,7 +178,31 @@ unsafe extern "system" fn hook_proc(n_code: i32, w_param: usize, l_param: isize)
                         if let Some(app) = APP_HANDLE.get() {
                             let app_clone = app.clone();
                             let _ = app.run_on_main_thread(move || {
-                                let _ = crate::commands::native_toggle_fullscreen(app_clone);
+                                let _ = crate::browser::window::toggle_fullscreen_hotkey(&app_clone);
+                            });
+                        }
+                    }
+                    return 1;
+                }
+            }
+        } else if kbd.vk_code == VK_ESCAPE {
+            if w_param == WM_KEYUP || w_param == WM_SYSKEYUP {
+                if ESCAPE_SWALLOWED.swap(false, Ordering::SeqCst) {
+                    return 1;
+                }
+            } else if (w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN)
+                && !any_modifier_down()
+                && crate::browser::window::IS_FULLSCREEN.load(Ordering::SeqCst)
+                && !crate::browser::window::CONTAINS_HTML5_FULLSCREEN.load(Ordering::SeqCst)
+            {
+                let fg_hwnd = GetForegroundWindow();
+                if is_our_app(fg_hwnd) {
+                    let already_held = ESCAPE_SWALLOWED.swap(true, Ordering::SeqCst);
+                    if !already_held {
+                        if let Some(app) = APP_HANDLE.get() {
+                            let app_clone = app.clone();
+                            let _ = app.run_on_main_thread(move || {
+                                let _ = crate::browser::window::exit_fullscreen_if_active(&app_clone);
                             });
                         }
                     }
@@ -205,6 +236,8 @@ pub fn start(app: tauri::AppHandle) {
                     let hook = SetWindowsHookExW(13, Some(hook_proc), hmod, 0);
                     if hook != 0 {
                         HOOK.store(hook, Ordering::SeqCst);
+                    } else {
+                        log::warn!("[KEYBOARD_HOOK] SetWindowsHookExW failed: error={}", GetLastError());
                     }
 
                     let mut msg = std::mem::zeroed();

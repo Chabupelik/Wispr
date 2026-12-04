@@ -26,15 +26,8 @@ pub fn clear_browsing_artifacts(app: &tauri::AppHandle) {
         let _ = wv.clear_all_browsing_data();
     }
 
-    tokio::task::spawn_blocking(|| {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            let cache_path = std::path::Path::new(&local_app_data).join("EBWebView");
-            clean_directory(&cache_path);
-        }
-
-        let shell_cache = std::env::temp_dir().join("ShellCache");
-        clean_directory(&shell_cache);
-    });
-
-    log::info!("[TUNNEL] All browsing data cleared before switching to Tunnel mode");
+    // Note: Do NOT delete ShellCache on disk while the shared WebView2 environment is running,
+    // as removing live user-data files breaks subsequent child webview creation/navigation.
+    // On-disk cleanup happens before WebView2 init in lib::run() and on self-destruct/exit.
+    log::info!("[TUNNEL] All browsing data cleared via WebView2 API before switching mode");
 }

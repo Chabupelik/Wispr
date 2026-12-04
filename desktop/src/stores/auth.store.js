@@ -33,11 +33,21 @@ export const useAuthStore = defineStore('auth', () => {
     // 'idle' | 'authenticating' | 'connecting' | 'morphing' | 'done'
     const transitionPhase = ref('idle');
     const isDeviceFoundToastVisible = ref(false);
+    const decoyInstanceKey = ref(0);
     let sseAbortController = null;
     let sseRetryCount = 0;
     let sseRetryTimer = null;
     let tokenRefreshTimer = null;
     let unlistenTunnelAuth = null;
+    let morphTimer = null;
+    let authGeneration = 0;
+
+    const clearMorphTimer = () => {
+        if (morphTimer) {
+            clearTimeout(morphTimer);
+            morphTimer = null;
+        }
+    };
     const SSE_MAX_RETRY_DELAY_MS = 30000;
     const TOKEN_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 
@@ -203,14 +213,19 @@ export const useAuthStore = defineStore('auth', () => {
 
     // Быстрый вход по 6-значному коду из Telegram
     const loginWithOtp = async (code) => {
+        const currentGen = ++authGeneration;
         try {
+            clearMorphTimer();
             transitionPhase.value = 'authenticating';
             await initDeviceId();
+            if (currentGen !== authGeneration) return false;
+
             const { data } = await axios.post(`${getDynamicApiBase()}/api/auth/otp/verify`, {
                 code,
                 device_id: deviceId.value,
             });
 
+            if (currentGen !== authGeneration) return false;
             if (data.status !== 'ok') return false;
 
             const token = data.accessToken;
@@ -218,8 +233,6 @@ export const useAuthStore = defineStore('auth', () => {
             accessToken.value = token;
             refreshToken.value = data.refreshToken || '';
             axios.defaults.headers.common['Authorization'] = `Bearer ${token}`;
-
-
 
             transitionPhase.value = 'connecting';
 
@@ -237,8 +250,15 @@ export const useAuthStore = defineStore('auth', () => {
                 assignedDomain = `stream.${url.hostname}`;
             }
 
+            if (currentGen !== authGeneration) return false;
+
             const wispUrl = `wss://${assignedDomain}/v1/live/`;
             await startProxyTunnel(token, wispUrl);
+
+            if (currentGen !== authGeneration) {
+                await invoke('stop_tunnel').catch(() => {});
+                return false;
+            }
 
             if (unlistenTunnelAuth) {
                 unlistenTunnelAuth();
@@ -249,11 +269,16 @@ export const useAuthStore = defineStore('auth', () => {
                 logout();
             }).catch(() => null);
 
+            if (currentGen !== authGeneration) return false;
+
             startTokenRefreshLoop();
 
             transitionPhase.value = 'morphing';
-            setTimeout(() => {
-                transitionPhase.value = 'done';
+            morphTimer = setTimeout(() => {
+                morphTimer = null;
+                if (currentGen === authGeneration && isProxyReady.value && accessToken.value) {
+                    transitionPhase.value = 'done';
+                }
             }, 220);
             
             initSse();
@@ -261,7 +286,10 @@ export const useAuthStore = defineStore('auth', () => {
             return true;
         } catch (error) {
             console.error('Ошибка входа по OTP:', error);
-            transitionPhase.value = 'idle';
+            if (currentGen === authGeneration) {
+                clearMorphTimer();
+                transitionPhase.value = 'idle';
+            }
             return false;
         }
     };
@@ -284,11 +312,13 @@ export const useAuthStore = defineStore('auth', () => {
         }
     };
 
-    // Выход из сессии с зачисткой следов (мгновенно в UI, очистка в фоне)
+    // Выход из сессии с зачисткой следов (сначала закрываем вкладки и туннель, затем монтируем FakeChromeView)
     let isLoggingOut = false;
     const logout = async () => {
         if (isLoggingOut) return;
         isLoggingOut = true;
+        authGeneration++;
+        clearMorphTimer();
 
         const prevToken = accessToken.value;
         closeSse();
@@ -297,26 +327,27 @@ export const useAuthStore = defineStore('auth', () => {
             unlistenTunnelAuth();
             unlistenTunnelAuth = null;
         }
-
-        user.value = null;
-        accessToken.value = '';
-        refreshToken.value = '';
-        isProxyReady.value = false;
-        proxyInfo.value = null;
-        transitionPhase.value = 'idle';
         delete axios.defaults.headers.common['Authorization'];
-
-        const browserStore = useBrowserStore();
-        if (browserStore && typeof browserStore.clearUserSession === 'function') {
-            browserStore.clearUserSession();
-        }
 
         try {
             await Promise.all([
+                invoke('native_exit_fullscreen_if_active').catch(() => {}),
                 invoke('native_close_all_tabs').catch((e) => console.error('native_close_all_tabs error:', e)),
                 invoke('stop_tunnel').catch((e) => console.error('stop_tunnel error:', e)),
             ]);
         } finally {
+            const browserStore = useBrowserStore();
+            if (browserStore && typeof browserStore.clearUserSession === 'function') {
+                browserStore.clearUserSession();
+            }
+
+            user.value = null;
+            accessToken.value = '';
+            refreshToken.value = '';
+            isProxyReady.value = false;
+            proxyInfo.value = null;
+            transitionPhase.value = 'idle';
+            decoyInstanceKey.value += 1;
             isLoggingOut = false;
         }
 
@@ -343,6 +374,7 @@ export const useAuthStore = defineStore('auth', () => {
         isProxyReady,
         transitionPhase,
         isDeviceFoundToastVisible,
+        decoyInstanceKey,
         loginWithOtp,
         logout,
         initDeviceId,

@@ -137,6 +137,7 @@
               </button>
             </div>
             <input 
+              ref="urlInputRef"
               v-model="inputUrl" 
               type="text" 
               class="w-full bg-transparent border-none outline-none text-zinc-100 text-[14px] placeholder-zinc-500 leading-[34px] ml-2 pr-7 -translate-y-[0px]"
@@ -161,7 +162,7 @@
           <!-- Menu (Three dots) -->
           <button 
             ref="menuBtnRef"
-            @click="toggleMenuWidget" 
+            @mousedown.stop.prevent="toggleMenuWidget" 
             class="w-8 h-8 flex items-center justify-center text-[#e8eaed] rounded-full transition-colors" 
             :class="isMenuOpen ? 'bg-[#545454]' : 'hover:bg-[#545454]'"
           >
@@ -195,8 +196,6 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAuthStore } from '../stores/auth.store';
 import api from '../services/api';
-import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 
 const updateAppTitle = (title) => {
   if (authStore.isProxyReady) return;
@@ -209,6 +208,7 @@ const tabsContainerRef = ref(null);
 let resizeObserver = null;
 let tabsResizeObserver = null;
 const showScrollArrows = ref(false);
+const urlInputRef = ref(null);
 const inputUrl = ref('google.com');
 
 const progressWidth = computed(() => {
@@ -250,9 +250,6 @@ const onFaviconError = (tab) => {
   if (tab && tab.id) failedFavicons.value.add(tab.id);
 };
 
-let lastMenuWidgetCloseTime = 0;
-let lastDownloadsWidgetCloseTime = 0;
-
 // Menu widget channel
 const menuChannel = new BroadcastChannel('menu-widget-channel');
 menuChannel.onmessage = (e) => {
@@ -260,7 +257,6 @@ menuChannel.onmessage = (e) => {
     handleMenuAction(e.data.action);
   } else if (e.data.type === 'widget-closed') {
     isMenuOpen.value = false;
-    lastMenuWidgetCloseTime = Date.now();
   }
 };
 
@@ -269,7 +265,6 @@ const downloadsChannel = new BroadcastChannel('downloads-channel');
 downloadsChannel.onmessage = (e) => {
   if (e.data.type === 'widget-closed') {
     isDownloadsOpen.value = false;
-    lastDownloadsWidgetCloseTime = Date.now();
   }
 };
 
@@ -279,49 +274,27 @@ const handleMenuAction = (action) => {
       addTab();
       break;
     case 'downloads':
-      toggleDownloadsWidget();
+      invoke('native_toggle_widget', { label: 'downloads-widget', width: 320, forceOpen: true })
+        .then((v) => { isDownloadsOpen.value = !!v; })
+        .catch(() => {});
       break;
   }
 };
 
 const toggleMenuWidget = async () => {
-  if (Date.now() - lastMenuWidgetCloseTime < 200) return;
   try {
-    isMenuOpen.value = !!(await invoke('native_toggle_widget', { label: 'menu-widget', width: 320 }));
+    isMenuOpen.value = !!(await invoke('native_toggle_widget', { label: 'menu-widget', width: 320, forceOpen: false }));
   } catch (err) {
     console.error('Ошибка переключения виджета меню:', err);
   }
 };
 
-const toggleDownloadsWidget = async () => {
-  if (Date.now() - lastDownloadsWidgetCloseTime < 200) return;
-  try {
-    isDownloadsOpen.value = !!(await invoke('native_toggle_widget', { label: 'downloads-widget', width: 320 }));
-  } catch (err) {
-    console.error('Ошибка переключения виджета загрузок:', err);
-  }
-};
-
-const closeWidgetExternally = async (widgetLabel) => {
-  try {
-    const widget = await WebviewWindow.getByLabel(widgetLabel);
-    if (widget) {
-      const isVisible = await widget.isVisible();
-      if (isVisible) {
-        await widget.hide();
-      }
-    }
-  } catch (e) {
-    console.error(e);
-  }
-};
-
-const closeAllWidgets = async () => {
-  if (!isMenuOpen.value && !isDownloadsOpen.value) return; // Prevent IPC flood
+const closeAllWidgets = () => {
+  if (!isMenuOpen.value && !isDownloadsOpen.value) return;
   isMenuOpen.value = false;
   isDownloadsOpen.value = false;
-  await closeWidgetExternally('menu-widget');
-  await closeWidgetExternally('downloads-widget');
+  invoke('native_hide_widget', { label: 'menu-widget' }).catch(() => {});
+  invoke('native_hide_widget', { label: 'downloads-widget' }).catch(() => {});
 };
 
 const checkScrollArrows = () => {
@@ -335,8 +308,9 @@ const scrollTabs = (delta) => {
   }
 };
 
-const tabs = ref([{ id: 'fake_tab_1', title: 'Новая вкладка', url: 'https://google.com', isLoading: true, isNewTab: true, hasCommittedPage: false, openerTabId: null, favicon: '', _animating: false }]);
-const activeTabId = ref('fake_tab_1');
+const initialTabId = `fake_tab_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+const tabs = ref([{ id: initialTabId, title: 'Новая вкладка', url: 'https://google.com', isLoading: true, isNewTab: true, hasCommittedPage: false, openerTabId: null, favicon: '', _animating: false }]);
+const activeTabId = ref(initialTabId);
 
 // Tab drag-and-drop reordering
 const draggedTabIndex = ref(-1);
@@ -406,6 +380,14 @@ const formatDisplayUrl = (url) => {
   else if (displayUrl.startsWith('http://www.')) displayUrl = displayUrl.replace('http://www.', '');
   else if (displayUrl.startsWith('http://')) displayUrl = displayUrl.replace('http://', '');
   if (displayUrl.endsWith('/')) displayUrl = displayUrl.slice(0, -1);
+  displayUrl = displayUrl.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+    try {
+      const dec = decodeURIComponent(seq);
+      return /\s/.test(dec) ? seq : dec;
+    } catch (_) {
+      return seq;
+    }
+  });
   return displayUrl;
 };
 
@@ -509,7 +491,7 @@ watch(() => activeTabId.value, async (newId, oldId) => {
       }
     }
   }
-}, { immediate: true });
+});
 
 const navigate = async () => {
   let url = inputUrl.value.trim();
@@ -593,21 +575,60 @@ onMounted(async () => {
     tabsResizeObserver.observe(tabsContainerRef.value);
   }
 
-  // Close widgets on main window move/resize/blur
-  const mainWindow = getCurrentWindow();
-  unlistenListeners.push(await mainWindow.onMoved(closeAllWidgets));
-  unlistenListeners.push(await mainWindow.onResized(closeAllWidgets));
-  unlistenListeners.push(await mainWindow.onFocusChanged(() => {
-    closeAllWidgets();
+  unlistenListeners.push(await listen('widget-visibility-changed', (event) => {
+    const { label, visible } = event.payload || {};
+    if (label === 'menu-widget') {
+      isMenuOpen.value = !!visible;
+    } else if (label === 'downloads-widget') {
+      isDownloadsOpen.value = !!visible;
+    }
   }));
 
   window.addEventListener('mousedown', handleMainWindowMousedown);
 
+  const applyFakeTabUrl = (tabId, rawUrl) => {
+    const tab = tabs.value.find(t => t.id === tabId);
+    if (!tab || !rawUrl || rawUrl === 'about:blank' || rawUrl.startsWith('data:')) return;
+    tab.url = rawUrl;
+    const isGoogleHome = rawUrl.match(/^https?:\/\/(www\.)?google\.[a-z.]{2,6}\/?$/);
+    if (tab.isNewTab && !isGoogleHome) {
+      tab.isNewTab = false;
+    }
+    if (activeTabId.value === tabId && document.activeElement !== urlInputRef.value) {
+      inputUrl.value = tab.isNewTab ? '' : formatDisplayUrl(rawUrl);
+    }
+  };
+
   unlistenListeners.push(await listen('webview-loading', (event) => {
     if (authStore.isProxyReady) return;
-    const { tabId } = event.payload || {};
+    const { tabId, url } = event.payload || {};
     const tab = tabs.value.find(t => t.id === tabId);
-    if (tab) tab.isLoading = true;
+    if (tab) {
+      tab.isLoading = true;
+      if (url && !tab.isNewTab && activeTabId.value === tabId && document.activeElement !== urlInputRef.value) {
+        inputUrl.value = formatDisplayUrl(url);
+      }
+    }
+  }));
+
+  unlistenListeners.push(await listen('webview-url-changed', (event) => {
+    if (authStore.isProxyReady) return;
+    const p = event.payload || {};
+    applyFakeTabUrl(p.tabId || p.tab_id, p.url);
+  }));
+
+  unlistenListeners.push(await listen('webview-navigation-completed', (event) => {
+    if (authStore.isProxyReady) return;
+    const p = event.payload || {};
+    const tId = p.tabId || p.tab_id;
+    const tab = tabs.value.find(t => t.id === tId);
+    if (tab) {
+      tab.isLoading = false;
+      if (p.success && p.url && p.url !== 'about:blank' && !p.url.startsWith('data:')) {
+        tab.hasCommittedPage = true;
+        applyFakeTabUrl(tId, p.url);
+      }
+    }
   }));
 
   unlistenListeners.push(await listen('webview-loaded', (event) => {
@@ -617,19 +638,8 @@ onMounted(async () => {
     const tab = tabs.value.find(t => t.id === tId);
     if (tab) {
       tab.isLoading = false;
-      if (p.url && p.url !== 'about:blank' && !p.url.startsWith('data:')) {
-        tab.url = p.url;
-        tab.hasCommittedPage = true;
-
-        // Если это больше не главная страница Google (например, пошел поиск или другой сайт)
-        const isGoogleHome = p.url.match(/^https?:\/\/(www\.)?google\.[a-z.]{2,6}\/?$/);
-        if (tab.isNewTab && !isGoogleHome) {
-          tab.isNewTab = false;
-        }
-
-        if (activeTabId.value === tId) {
-          inputUrl.value = tab.isNewTab ? '' : formatDisplayUrl(p.url);
-        }
+      if (tab.hasCommittedPage && p.url) {
+        applyFakeTabUrl(tId, p.url);
       }
     }
   }));
@@ -690,6 +700,33 @@ onMounted(async () => {
     activeTabId.value = newId;
     tabs.value.push(newTab);
   }));
+
+  // Navigate initial decoy tab only AFTER all webview listeners and header height are initialized
+  if (!authStore.isProxyReady) {
+    const initialTab = tabs.value.find(t => t.id === activeTabId.value);
+    if (initialTab) {
+      updateAppTitle(initialTab.title);
+      inputUrl.value = initialTab.isNewTab ? '' : formatDisplayUrl(initialTab.url || '');
+      if (headerWrapper.value) {
+        const h = headerWrapper.value.getBoundingClientRect().height;
+        if (h > 0) {
+          lastSentHeight = h;
+          await invoke('native_update_top_bar_height', { height: h }).catch(() => {});
+        }
+      }
+      if (initialTab.url) {
+        initialTab.isLoading = true;
+        const initId = initialTab.id;
+        setTimeout(() => {
+          const t = tabs.value.find(x => x.id === initId);
+          if (t && t.isLoading) t.isLoading = false;
+        }, 15000);
+        invoke('native_navigate_tab', { tabId: initId, url: initialTab.url }).catch(() => {
+          initialTab.isLoading = false;
+        });
+      }
+    }
+  }
 
   // Log open event in background without blocking listeners/observers
   (async () => {

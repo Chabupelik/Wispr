@@ -1,7 +1,7 @@
 <template>
   <div class="w-full h-full bg-[#282a2d]/95 backdrop-blur-2xl flex flex-col font-sans select-none overflow-hidden rounded-lg border border-[#3b3e41] shadow-2xl text-zinc-300">
     <!-- Header -->
-    <div class="flex items-center justify-between px-3.5 py-3 border-b border-[#3b3e41] bg-[#2c2e31]/90" @mousedown="startDragging">
+    <div class="flex items-center justify-between px-3.5 py-3 border-b border-[#3b3e41] bg-[#2c2e31]/90">
       <div class="flex items-center space-x-2 pointer-events-none">
         <div class="w-6 h-6 rounded-lg bg-[#3b3e41] flex items-center justify-center text-zinc-400">
           <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -139,12 +139,9 @@ import { ref, onMounted, onUnmounted } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
-const startDragging = () => invoke('native_start_dragging').catch(() => {});
-
 const downloads = ref([]);
 const appWindow = getCurrentWindow();
 let channel = null;
-let unlistenBlur = null;
 
 onMounted(async () => {
   channel = new BroadcastChannel('downloads-channel');
@@ -159,30 +156,15 @@ onMounted(async () => {
   // Запрашиваем актуальные данные при старте
   channel.postMessage({ type: 'request-sync' });
   
-  // Закрытие при потере фокуса (клик вне виджета)
-  window.addEventListener('blur', handleBlur);
   window.addEventListener('keydown', handleKeydown);
-
-  try {
-    appWindow.onFocusChanged(({ payload: focused }) => {
-      if (!focused) closeWidget();
-    });
-  } catch (err) {
-    console.error('Ошибка подписки на focus:', err);
-  }
 });
 
 onUnmounted(() => {
   if (channel) {
     channel.close();
   }
-  window.removeEventListener('blur', handleBlur);
   window.removeEventListener('keydown', handleKeydown);
 });
-
-const handleBlur = () => {
-  closeWidget();
-};
 
 const handleKeydown = (e) => {
   if (e.key === 'Escape') {
@@ -191,7 +173,7 @@ const handleKeydown = (e) => {
 };
 
 const closeWidget = () => {
-  appWindow.hide();
+  invoke('native_hide_widget', { label: 'downloads-widget' }).catch(() => appWindow.hide());
   if (channel) {
     channel.postMessage({ type: 'widget-closed' });
   }

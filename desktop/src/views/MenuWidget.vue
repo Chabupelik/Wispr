@@ -93,7 +93,8 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue';
+import { ref, onMounted, onUnmounted } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
 const zoomLevel = ref(100);
@@ -105,18 +106,28 @@ channel.onmessage = (e) => {
   }
 };
 
-const sendAction = (action) => {
-  channel.postMessage({ type: 'action', action });
-  getCurrentWindow().hide();
+const closeMenu = () => {
+  invoke('native_hide_widget', { label: 'menu-widget' }).catch(() => getCurrentWindow().hide());
+  channel.postMessage({ type: 'widget-closed' });
 };
 
-// Close on click outside (blur)
+const handleKeydown = (e) => {
+  if (e.key === 'Escape') {
+    closeMenu();
+  }
+};
+
 onMounted(() => {
-  getCurrentWindow().onFocusChanged(({ payload: focused }) => {
-    if (!focused) {
-      getCurrentWindow().hide();
-      channel.postMessage({ type: 'widget-closed' });
-    }
-  });
+  window.addEventListener('keydown', handleKeydown);
 });
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown);
+  channel.close();
+});
+
+const sendAction = (action) => {
+  channel.postMessage({ type: 'action', action });
+  closeMenu();
+};
 </script>

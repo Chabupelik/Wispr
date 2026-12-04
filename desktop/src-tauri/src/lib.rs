@@ -93,6 +93,12 @@ pub fn run() {
             log::info!("=== WISP DIAGNOSTIC END ===");
 
             keyboard_hook::start(app.handle().clone());
+            crate::browser::attach_main_webview_handlers(app.handle());
+            for lbl in ["downloads-widget", "menu-widget"] {
+                if let Some(popup) = app.get_webview_window(lbl) {
+                    crate::browser::window::ensure_popup_owned(app.handle(), &popup);
+                }
+            }
 
             Ok(())
         })
@@ -119,6 +125,7 @@ pub fn run() {
             native_close_window,
             native_prepare_exit,
             native_toggle_widget,
+            native_hide_widget,
             native_start_dragging,
             native_title_changed,
             native_favicon_changed,
@@ -134,6 +141,18 @@ pub fn run() {
             force_exit,
         ])
         .on_window_event(|window, event| {
+            let label = window.label();
+            if label == "downloads-widget" || label == "menu-widget" {
+                if let tauri::WindowEvent::Focused(false) = event {
+                    crate::browser::window::record_popup_blur_and_hide(window.app_handle(), label);
+                }
+                return;
+            }
+
+            if label != "main" {
+                return;
+            }
+
             match event {
                 tauri::WindowEvent::Destroyed => {
                     keyboard_hook::stop();
@@ -141,9 +160,15 @@ pub fn run() {
                         tm.shutdown();
                     }
                 }
-                tauri::WindowEvent::CloseRequested { .. } => {}
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    crate::browser::window::hide_all_popups(window.app_handle());
+                }
+                tauri::WindowEvent::Moved(_) => {
+                    crate::browser::window::hide_all_popups(window.app_handle());
+                }
                 tauri::WindowEvent::Resized(_) => {
                     let app = window.app_handle();
+                    crate::browser::window::hide_all_popups(app);
                     let win = app.get_window("main").or_else(|| app.windows().into_values().next());
                     if let Some(main_win) = win {
                         let tab_mgr = app.state::<TabManager>();
