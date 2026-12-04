@@ -105,7 +105,7 @@ test("WispSession sends initial CONTINUE and blocks blacklisted hostnames", () =
 	const initPlain = decryptWispFrame(key, ws.sentFrames[0]);
 	assert.equal(initPlain[0], WISP_TYPE_CONTINUE);
 	assert.equal(initPlain.readUInt32LE(1), 0);
-	assert.equal(initPlain.readUInt32LE(5), 64);
+	assert.equal(initPlain.readUInt32LE(5), 128);
 
 	// Connect to blacklisted hostname example.com
 	const hostBytes = Buffer.from("example.com", "utf8");
@@ -189,7 +189,7 @@ test("WispSession enforces ws bufferedAmount backpressure and fair scheduling", 
 
 	// High bufferedAmount should pause all target sockets and stop flushing
 	ws.sentFrames.length = 0;
-	ws.bufferedAmount = 256 * 1024;
+	ws.bufferedAmount = 1024 * 1024;
 	s1.readQueue.push(Buffer.from("blocked"));
 	session.enqueueStreamSend(s1);
 	session.flush();
@@ -259,17 +259,27 @@ test("WispSession replenishes client TX credits via CONTINUE and pauses on zero 
 	assert.equal(decryptWispFrame(key, ws.sentFrames[1]).subarray(5).toString(), "chunk-2");
 	assert.equal(sock.paused, false);
 
-	// Client sends 32 DATA packets -> server should send CONTINUE(64)
+	// Client sends 48 DATA packets -> server should send CONTINUE(128)
 	ws.sentFrames.length = 0;
-	for (let i = 0; i < 32; i++) {
+	for (let i = 0; i < 48; i++) {
 		session.handleIncomingEncrypted(encryptWispFrame(key, WISP_TYPE_DATA, 5, Buffer.from("x")));
 	}
-	assert.equal(sock.written.length, 32);
+	assert.equal(sock.written.length, 48);
 	assert.equal(ws.sentFrames.length, 1);
 	const contPlain = decryptWispFrame(key, ws.sentFrames[0]);
 	assert.equal(contPlain[0], WISP_TYPE_CONTINUE);
 	assert.equal(contPlain.readUInt32LE(1), 5);
-	assert.equal(contPlain.readUInt32LE(5), 64);
+	assert.equal(contPlain.readUInt32LE(5), 128);
 
 	session.cleanup();
+});
+
+test("encryptWispFrame generates unique nonces across frames from pool", () => {
+	const key = makeAesKey();
+	const nonces = new Set();
+	for (let i = 0; i < 400; i++) {
+		const frame = encryptWispFrame(key, WISP_TYPE_DATA, 1, Buffer.from("nonce-check"));
+		nonces.add(frame.subarray(0, 12).toString("hex"));
+	}
+	assert.equal(nonces.size, 400);
 });

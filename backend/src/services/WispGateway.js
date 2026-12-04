@@ -18,15 +18,17 @@ export const CLOSE_REASON = {
 	HOST_BLOCKED: 0x48,
 };
 
-const STREAM_TX_BUFFER_SIZE = 64;
-const STREAM_CONTINUE_THRESHOLD = 32;
-const DEFAULT_CLIENT_RX_WINDOW = 48;
+const STREAM_TX_BUFFER_SIZE = 128;
+const STREAM_CONTINUE_THRESHOLD = 48;
+const DEFAULT_CLIENT_RX_WINDOW = 256;
 const MAX_STREAM_WRITE_QUEUE = 256;
-const MAX_READ_QUEUE_CHUNKS = 12;
+const MAX_READ_QUEUE_CHUNKS = 96;
+const MAX_READ_QUEUE_BYTES = 1024 * 1024;
 const MAX_WISP_DATA_CHUNK = 16384;
-const WS_HIGH_WATER_MARK = 128 * 1024;
-const WS_LOW_WATER_MARK = 32 * 1024;
-const MAX_PACKETS_PER_FLUSH_TURN = 32;
+const WS_HIGH_WATER_MARK = 512 * 1024;
+const WS_LOW_WATER_MARK = 128 * 1024;
+const MAX_PACKETS_PER_FLUSH_TURN = 48;
+const BACKPRESSURE_RETRY_MS = 5;
 const DNS_TTL_MS = 120_000;
 const DNS_CACHE_MAX_SIZE = 4096;
 const TCP_CONNECT_TIMEOUT_MS = 15_000;
@@ -147,6 +149,19 @@ async function resolveHostname(hostname) {
 	return await pending;
 }
 
+const NONCE_POOL_SIZE = 4092;
+const noncePool = Buffer.allocUnsafe(NONCE_POOL_SIZE);
+let noncePoolOffset = NONCE_POOL_SIZE;
+
+function copyRandomNonce12(target, offset = 0) {
+	if (noncePoolOffset + 12 > NONCE_POOL_SIZE) {
+		crypto.randomFillSync(noncePool);
+		noncePoolOffset = 0;
+	}
+	noncePool.copy(target, offset, noncePoolOffset, noncePoolOffset + 12);
+	noncePoolOffset += 12;
+}
+
 /**
  * Encrypts a WISP frame [type (1B) | streamId (4B LE) | payload] into
  * [iv (12B) | ciphertext | authTag (16B)] using a single output allocation.
@@ -154,7 +169,7 @@ async function resolveHostname(hostname) {
 export function encryptWispFrame(aesKey, type, streamId, payload = null) {
 	const payloadLen = payload ? payload.length : 0;
 	const out = Buffer.allocUnsafe(12 + 5 + payloadLen + 16);
-	crypto.randomFillSync(out, 0, 12);
+	copyRandomNonce12(out, 0);
 
 	const header = Buffer.allocUnsafe(5);
 	header[0] = type;
@@ -308,6 +323,7 @@ export class WispSession {
 			writeDraining: false,
 			consumedPackets: 0,
 			readQueue: [],
+			readQueueBytes: 0,
 			inSendRing: false,
 			clientCredits: this.rxWindow,
 			pausedByFlow: false,
@@ -370,6 +386,7 @@ export class WispSession {
 					stream.readQueue.push(chunk.subarray(off, Math.min(off + MAX_WISP_DATA_CHUNK, chunk.length)));
 				}
 			}
+			stream.readQueueBytes = (stream.readQueueBytes || 0) + chunk.length;
 
 			this.enqueueStreamSend(stream);
 			this.updateTargetSocketPause(stream);
@@ -483,7 +500,7 @@ export class WispSession {
 
 		if (streamId === 0) {
 			this.rxFlowControlEnabled = true;
-			this.rxWindow = Math.max(16, Math.min(256, val));
+			this.rxWindow = Math.max(16, Math.min(512, val));
 			for (const stream of this.streams.values()) {
 				stream.clientCredits = Math.min(this.rxWindow, stream.clientCredits);
 			}
@@ -512,6 +529,7 @@ export class WispSession {
 		if (stream.writeQueue.length > 0 || stream.writeDraining) {
 			stream.closeAfterWrite = true;
 			stream.readQueue.length = 0;
+			stream.readQueueBytes = 0;
 			return;
 		}
 		this.destroyStream(stream);
@@ -545,6 +563,7 @@ export class WispSession {
 		this.streams.delete(stream.id);
 		stream.writeQueue.length = 0;
 		stream.readQueue.length = 0;
+		stream.readQueueBytes = 0;
 		if (stream.socket && !stream.socket.destroyed) {
 			stream.socket.end();
 			const sock = stream.socket;
@@ -576,7 +595,8 @@ export class WispSession {
 	updateTargetSocketPause(stream) {
 		if (!stream.socket || stream.socket.destroyed || stream.connecting || stream.closed) return;
 
-		const queueFull = stream.readQueue.length >= MAX_READ_QUEUE_CHUNKS;
+		const qBytes = stream.readQueueBytes || 0;
+		const queueFull = stream.readQueue.length >= MAX_READ_QUEUE_CHUNKS || qBytes >= MAX_READ_QUEUE_BYTES;
 		const noClientCredits = this.rxFlowControlEnabled && stream.clientCredits <= stream.readQueue.length;
 		const wsBackpressured = this.backpressured || this.clientWs.bufferedAmount >= WS_HIGH_WATER_MARK;
 		const shouldPause = queueFull || noClientCredits || wsBackpressured;
@@ -586,7 +606,7 @@ export class WispSession {
 			stream.socket.pause();
 		} else if (!shouldPause && stream.pausedByFlow) {
 			// Hysteresis: resume when readQueue drops below half
-			if (stream.readQueue.length <= MAX_READ_QUEUE_CHUNKS / 2) {
+			if (stream.readQueue.length <= MAX_READ_QUEUE_CHUNKS / 2 && qBytes <= MAX_READ_QUEUE_BYTES / 2) {
 				stream.pausedByFlow = false;
 				stream.socket.resume();
 			}
@@ -633,7 +653,7 @@ export class WispSession {
 		this._drainTimer = setTimeout(() => {
 			this._drainTimer = null;
 			this.onWsDrain();
-		}, 25);
+		}, BACKPRESSURE_RETRY_MS);
 		if (this._drainTimer.unref) this._drainTimer.unref();
 	}
 
@@ -713,6 +733,7 @@ export class WispSession {
 
 				emptyPasses = 0;
 				const chunk = stream.readQueue.shift();
+				stream.readQueueBytes = Math.max(0, (stream.readQueueBytes || chunk.length) - chunk.length);
 				const hitHighWater = this.clientWs.bufferedAmount + chunk.length + 33 >= WS_HIGH_WATER_MARK;
 				this.sendEncrypted(WISP_TYPE_DATA, stream.id, chunk, hitHighWater);
 				if (this.rxFlowControlEnabled) {
@@ -781,6 +802,7 @@ export class WispSession {
 			stream.closed = true;
 			stream.writeQueue.length = 0;
 			stream.readQueue.length = 0;
+			stream.readQueueBytes = 0;
 			if (stream.socket && !stream.socket.destroyed) {
 				stream.socket.destroy();
 			}

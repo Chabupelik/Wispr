@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-const COPY_BUF_SIZE: usize = 16 * 1024;
+const COPY_BUF_SIZE: usize = 128 * 1024;
 const MAX_HTTP_HEADER_SIZE: usize = 16 * 1024;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
