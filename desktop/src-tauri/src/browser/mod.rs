@@ -1,8 +1,10 @@
 pub mod window;
 
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager, WebviewBuilder, WebviewUrl};
 use url::Url;
 
@@ -65,22 +67,161 @@ fn any_modifier_key_down() -> bool {
     }
 }
 
+#[cfg(windows)]
+fn normalize_download_key(path: &str) -> String {
+    path.trim().to_ascii_lowercase()
+}
+
+#[cfg(not(windows))]
+fn normalize_download_key(path: &str) -> String {
+    path.trim().to_string()
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+unsafe fn emit_webview_url(
+    app: &tauri::AppHandle,
+    tab_id: &str,
+    wv: &Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2>,
+) {
+    use webview2_com::take_pwstr;
+    use windows::core::PWSTR;
+
+    #[allow(non_snake_case)]
+    #[derive(serde::Serialize, Clone)]
+    struct UrlChangedPayload {
+        tabId: String,
+        url: String,
+    }
+
+    if let Some(wv) = wv {
+        let mut uri = PWSTR::null();
+        if wv.Source(&mut uri).is_ok() {
+            let url = take_pwstr(uri);
+            if !url.is_empty() && url != "about:blank" {
+                let _ = app.emit(
+                    "webview-url-changed",
+                    UrlChangedPayload {
+                        tabId: tab_id.to_string(),
+                        url,
+                    },
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn emit_native_download_finished(
+    app: &tauri::AppHandle,
+    tab_id: &str,
+    webview_label: &str,
+    dl_url: &str,
+    dl_path: &str,
+    op: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+    state: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_STATE,
+    finished_once: &AtomicBool,
+) {
+    use webview2_com::take_pwstr;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+    use windows::core::PWSTR;
+
+    #[allow(non_snake_case)]
+    #[derive(serde::Serialize, Clone)]
+    struct DlFinishedNativePayload {
+        tabId: String,
+        url: String,
+        success: bool,
+        path: String,
+        sizeBytes: i64,
+        receivedBytes: i64,
+        totalBytes: i64,
+    }
+
+    if finished_once.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let success = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+
+    let mut p_ptr = PWSTR::null();
+    let op_path = if op.ResultFilePath(&mut p_ptr).is_ok() {
+        take_pwstr(p_ptr)
+    } else {
+        String::new()
+    };
+    let final_path = if !dl_path.is_empty() {
+        dl_path.to_string()
+    } else {
+        op_path.clone()
+    };
+
+    let mut tot_raw = 0i64;
+    let _ = op.TotalBytesToReceive(&mut tot_raw);
+    let tot = tot_raw.max(0);
+
+    let mut rec_raw = 0i64;
+    let _ = op.BytesReceived(&mut rec_raw);
+    let rec = rec_raw.max(0);
+
+    let disk_size = if success && !final_path.is_empty() {
+        std::fs::metadata(&final_path)
+            .map(|m| m.len() as i64)
+            .ok()
+    } else {
+        None
+    };
+    let size_bytes = disk_size.unwrap_or_else(|| rec.max(tot)).max(0);
+
+    if let Some(tm) = app.try_state::<TabManager>() {
+        if !dl_path.is_empty() {
+            tm.mark_download_finished(app, webview_label, dl_path);
+        }
+        if !op_path.is_empty() && op_path != dl_path {
+            tm.mark_download_finished(app, webview_label, &op_path);
+        }
+    }
+
+    let _ = app.emit(
+        "webview-download-finished",
+        DlFinishedNativePayload {
+            tabId: tab_id.to_string(),
+            url: dl_url.to_string(),
+            success,
+            path: final_path,
+            sizeBytes: size_bytes,
+            receivedBytes: if success { size_bytes } else { rec },
+            totalBytes: tot.max(size_bytes),
+        },
+    );
+}
+
 pub fn attach_webview2_native_handlers(webview: &tauri::Webview, tab_id: Option<String>) {
     #[cfg(windows)]
     {
         let app = webview.app_handle().clone();
+        let webview_label = webview.label().to_string();
         let _ = webview.with_webview(move |platform_wv| unsafe {
-            use std::sync::atomic::Ordering;
             use webview2_com::Microsoft::Web::WebView2::Win32::{
-                COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+                ICoreWebView2_4, COREWEBVIEW2_DOWNLOAD_STATE,
+                COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_KEY_EVENT_KIND,
+                COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                COREWEBVIEW2_PHYSICAL_KEY_STATUS,
             };
             use webview2_com::{
-                take_pwstr, AcceleratorKeyPressedEventHandler,
+                take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
                 ContainsFullScreenElementChangedEventHandler, DocumentTitleChangedEventHandler,
+                DownloadStartingEventHandler, HistoryChangedEventHandler,
                 NavigationCompletedEventHandler, SourceChangedEventHandler,
+                StateChangedEventHandler,
             };
-            use windows::core::{BOOL, PWSTR};
+            use windows::core::{Interface, BOOL, PWSTR};
 
             let controller = platform_wv.controller();
             let Ok(core_wv) = controller.CoreWebView2() else {
@@ -143,13 +284,6 @@ pub fn attach_webview2_native_handlers(webview: &tauri::Webview, tab_id: Option<
             );
 
             if let Some(tid) = tab_id {
-                #[allow(non_snake_case)]
-                #[derive(serde::Serialize, Clone)]
-                struct UrlChangedPayload {
-                    tabId: String,
-                    url: String,
-                }
-
                 #[derive(serde::Serialize, Clone)]
                 struct TitleChangedPayload {
                     tab_id: String,
@@ -164,29 +298,36 @@ pub fn attach_webview2_native_handlers(webview: &tauri::Webview, tab_id: Option<
                     success: bool,
                 }
 
+                #[allow(non_snake_case)]
+                #[derive(serde::Serialize, Clone)]
+                struct DlProgressPayload {
+                    tabId: String,
+                    url: String,
+                    path: String,
+                    receivedBytes: i64,
+                    totalBytes: i64,
+                }
+
                 let mut src_token = 0i64;
                 let app_src = app.clone();
                 let tid_src = tid.clone();
                 let _ = core_wv.add_SourceChanged(
                     &SourceChangedEventHandler::create(Box::new(move |wv, _args| {
-                        if let Some(wv) = wv {
-                            let mut uri = PWSTR::null();
-                            if wv.Source(&mut uri).is_ok() {
-                                let url = take_pwstr(uri);
-                                if !url.is_empty() && url != "about:blank" {
-                                    let _ = app_src.emit(
-                                        "webview-url-changed",
-                                        UrlChangedPayload {
-                                            tabId: tid_src.clone(),
-                                            url,
-                                        },
-                                    );
-                                }
-                            }
-                        }
+                        emit_webview_url(&app_src, &tid_src, &wv);
                         Ok(())
                     })),
                     &mut src_token,
+                );
+
+                let mut hist_token = 0i64;
+                let app_hist = app.clone();
+                let tid_hist = tid.clone();
+                let _ = core_wv.add_HistoryChanged(
+                    &HistoryChangedEventHandler::create(Box::new(move |wv, _args| {
+                        emit_webview_url(&app_hist, &tid_hist, &wv);
+                        Ok(())
+                    })),
+                    &mut hist_token,
                 );
 
                 let mut title_token = 0i64;
@@ -267,6 +408,168 @@ pub fn attach_webview2_native_handlers(webview: &tauri::Webview, tab_id: Option<
                     })),
                     &mut fs_token,
                 );
+
+                if let Ok(wv4) = core_wv.cast::<ICoreWebView2_4>() {
+                    let mut dl_start_token = 0i64;
+                    let app_dl = app.clone();
+                    let tid_dl = tid.clone();
+                    let label_dl = webview_label.clone();
+                    let _ = wv4.add_DownloadStarting(
+                        &DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
+                            let Some(args) = args else {
+                                return Ok(());
+                            };
+                            let Ok(op) = args.DownloadOperation() else {
+                                return Ok(());
+                            };
+
+                            let mut cancel_flag = BOOL::default();
+                            if args.Cancel(&mut cancel_flag).is_ok() && cancel_flag.as_bool() {
+                                return Ok(());
+                            }
+
+                            let mut uri_ptr = PWSTR::null();
+                            let dl_url = if op.Uri(&mut uri_ptr).is_ok() {
+                                take_pwstr(uri_ptr)
+                            } else {
+                                String::new()
+                            };
+
+                            let mut path_ptr = PWSTR::null();
+                            let mut dl_path = if args.ResultFilePath(&mut path_ptr).is_ok() {
+                                take_pwstr(path_ptr)
+                            } else {
+                                String::new()
+                            };
+                            if dl_path.is_empty() {
+                                let mut op_path_ptr = PWSTR::null();
+                                if op.ResultFilePath(&mut op_path_ptr).is_ok() {
+                                    dl_path = take_pwstr(op_path_ptr);
+                                }
+                            }
+
+                            let mut total_raw = 0i64;
+                            let _ = op.TotalBytesToReceive(&mut total_raw);
+                            let total_bytes = total_raw.max(0);
+
+                            let mut received_raw = 0i64;
+                            let _ = op.BytesReceived(&mut received_raw);
+                            let received_bytes = received_raw.max(0);
+
+                            if !dl_path.is_empty() {
+                                if let Some(tm) = app_dl.try_state::<TabManager>() {
+                                    tm.mark_download_active(&label_dl, &dl_path);
+                                }
+                            }
+
+                            let _ = app_dl.emit(
+                                "webview-download-progress",
+                                DlProgressPayload {
+                                    tabId: tid_dl.clone(),
+                                    url: dl_url.clone(),
+                                    path: dl_path.clone(),
+                                    receivedBytes: received_bytes,
+                                    totalBytes: total_bytes,
+                                },
+                            );
+
+                            let finished_once = Arc::new(AtomicBool::new(false));
+                            let last_emit_ms = Arc::new(AtomicU64::new(0));
+
+                            let mut bytes_token = 0i64;
+                            let app_prog = app_dl.clone();
+                            let tid_prog = tid_dl.clone();
+                            let url_prog = dl_url.clone();
+                            let path_prog = dl_path.clone();
+                            let finished_prog = Arc::clone(&finished_once);
+                            let last_emit_prog = Arc::clone(&last_emit_ms);
+                            let _ = op.add_BytesReceivedChanged(
+                                &BytesReceivedChangedEventHandler::create(Box::new(move |op_cb, _| {
+                                    if finished_prog.load(Ordering::SeqCst) {
+                                        return Ok(());
+                                    }
+                                    if let Some(op_cb) = op_cb {
+                                        let mut rec_raw = 0i64;
+                                        let _ = op_cb.BytesReceived(&mut rec_raw);
+                                        let rec = rec_raw.max(0);
+
+                                        let mut tot_raw = 0i64;
+                                        let _ = op_cb.TotalBytesToReceive(&mut tot_raw);
+                                        let tot = tot_raw.max(0);
+
+                                        let now = now_epoch_ms();
+                                        let prev = last_emit_prog.load(Ordering::Relaxed);
+                                        if now.saturating_sub(prev) >= 100 || (tot > 0 && rec >= tot) {
+                                            last_emit_prog.store(now, Ordering::Relaxed);
+                                            let _ = app_prog.emit(
+                                                "webview-download-progress",
+                                                DlProgressPayload {
+                                                    tabId: tid_prog.clone(),
+                                                    url: url_prog.clone(),
+                                                    path: path_prog.clone(),
+                                                    receivedBytes: rec,
+                                                    totalBytes: tot,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    Ok(())
+                                })),
+                                &mut bytes_token,
+                            );
+
+                            let mut state_token = 0i64;
+                            let finish_app = app_dl.clone();
+                            let finish_tid = tid_dl.clone();
+                            let finish_label = label_dl.clone();
+                            let finish_url = dl_url.clone();
+                            let finish_path = dl_path.clone();
+                            let finish_flag = Arc::clone(&finished_once);
+                            let _ = op.add_StateChanged(
+                                &StateChangedEventHandler::create(Box::new(move |op_cb, _| {
+                                    if let Some(op_cb) = op_cb {
+                                        let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                                        if op_cb.State(&mut state).is_ok()
+                                            && state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS
+                                        {
+                                            emit_native_download_finished(
+                                                &finish_app,
+                                                &finish_tid,
+                                                &finish_label,
+                                                &finish_url,
+                                                &finish_path,
+                                                &op_cb,
+                                                state,
+                                                &finish_flag,
+                                            );
+                                        }
+                                    }
+                                    Ok(())
+                                })),
+                                &mut state_token,
+                            );
+
+                            let mut cur_state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                            if op.State(&mut cur_state).is_ok()
+                                && cur_state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS
+                            {
+                                emit_native_download_finished(
+                                    &app_dl,
+                                    &tid_dl,
+                                    &label_dl,
+                                    &dl_url,
+                                    &dl_path,
+                                    &op,
+                                    cur_state,
+                                    &finished_once,
+                                );
+                            }
+
+                            Ok(())
+                        })),
+                        &mut dl_start_token,
+                    );
+                }
             }
         });
     }
@@ -312,6 +615,8 @@ pub struct TabManager {
     active_tab_id: Arc<Mutex<Option<String>>>,
     top_bar_height: Arc<Mutex<f64>>,
     last_non_fs_top_bar_height: Arc<Mutex<f64>>,
+    active_downloads: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    deferred_close_labels: Arc<Mutex<HashSet<String>>>,
 }
 
 impl TabManager {
@@ -321,6 +626,58 @@ impl TabManager {
             active_tab_id: Arc::new(Mutex::new(None)),
             top_bar_height: Arc::new(Mutex::new(84.0)),
             last_non_fs_top_bar_height: Arc::new(Mutex::new(84.0)),
+            active_downloads: Arc::new(Mutex::new(HashMap::new())),
+            deferred_close_labels: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    pub fn mark_download_active(&self, webview_label: &str, path: &str) {
+        let key = normalize_download_key(path);
+        if key.is_empty() {
+            return;
+        }
+        let mut map = self.active_downloads.lock();
+        map.entry(webview_label.to_string()).or_default().insert(key);
+    }
+
+    pub fn has_active_downloads(&self, webview_label: &str) -> bool {
+        let map = self.active_downloads.lock();
+        map.get(webview_label).map(|s| !s.is_empty()).unwrap_or(false)
+    }
+
+    pub fn mark_download_finished(
+        &self,
+        app_handle: &tauri::AppHandle,
+        webview_label: &str,
+        path: &str,
+    ) {
+        let still_active = {
+            let mut map = self.active_downloads.lock();
+            if let Some(set) = map.get_mut(webview_label) {
+                let key = normalize_download_key(path);
+                if !key.is_empty() {
+                    set.remove(&key);
+                }
+                if set.is_empty() {
+                    map.remove(webview_label);
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        };
+
+        if !still_active {
+            let should_close = self.deferred_close_labels.lock().remove(webview_label);
+            if should_close {
+                if let Some(wv) = app_handle.get_webview(webview_label) {
+                    let _ = app_handle.run_on_main_thread(move || {
+                        let _ = wv.close();
+                    });
+                }
+            }
         }
     }
 
@@ -524,6 +881,7 @@ impl TabManager {
                     setTimeout(notifyTitle, 150);
                 };
                 window.addEventListener('popstate', () => notifyUrl(window.location.href));
+                window.addEventListener('hashchange', () => notifyUrl(window.location.href));
                 const originalPushState = history.pushState;
                 history.pushState = function() {
                     originalPushState.apply(this, arguments);
@@ -700,6 +1058,11 @@ impl TabManager {
                     let _ = std::fs::create_dir_all(&dl_dir);
                     let (final_path, file_name) = unique_download_path(&dl_dir, &raw_name);
                     *destination = final_path.clone();
+                    let final_path_str = final_path.to_string_lossy().to_string();
+
+                    if let Some(tm) = webview.app_handle().try_state::<TabManager>() {
+                        tm.mark_download_active(webview.label(), &final_path_str);
+                    }
 
                     log::debug!("[DOWNLOAD] Saving to: {:?}", destination);
 
@@ -718,13 +1081,30 @@ impl TabManager {
                             tabId: t_id_dl.clone(),
                             url: url.to_string(),
                             filename: file_name,
-                            path: final_path.to_string_lossy().to_string(),
+                            path: final_path_str,
                         },
                     );
                     true
                 }
                 tauri::webview::DownloadEvent::Finished { url, path, success } => {
                     log::debug!("[DOWNLOAD] Finished: success={}, path={:?}", success, path);
+                    let path_str = path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let size_bytes = if success {
+                        path.as_ref()
+                            .and_then(|p| std::fs::metadata(p).ok())
+                            .map(|m| m.len() as i64)
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+
+                    if let Some(tm) = webview.app_handle().try_state::<TabManager>() {
+                        tm.mark_download_finished(webview.app_handle(), webview.label(), &path_str);
+                    }
+
                     #[derive(serde::Serialize, Clone)]
                     #[allow(non_snake_case)]
                     struct DlFinishedPayload {
@@ -732,6 +1112,9 @@ impl TabManager {
                         url: String,
                         success: bool,
                         path: String,
+                        sizeBytes: i64,
+                        receivedBytes: i64,
+                        totalBytes: i64,
                     }
                     use tauri::Emitter;
                     let _ = webview.emit(
@@ -740,7 +1123,10 @@ impl TabManager {
                             tabId: t_id_dl.clone(),
                             url: url.to_string(),
                             success,
-                            path: path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+                            path: path_str,
+                            sizeBytes: size_bytes,
+                            receivedBytes: size_bytes,
+                            totalBytes: size_bytes,
                         },
                     );
                     true
@@ -846,12 +1232,17 @@ impl TabManager {
             if let Some(wv) = app_handle.get_webview(&lbl) {
                 let _ = wv.set_position(tauri::LogicalPosition::new(-10000.0, -10000.0));
                 let _ = wv.hide();
-                let _ = wv.eval("try{window.stop();}catch(_){}");
-                let _ = app_handle.run_on_main_thread(move || {
-                    if let Err(e) = wv.close() {
-                        log::error!("[TAB_MANAGER] Error closing webview: {}", e);
-                    }
-                });
+                if self.has_active_downloads(&lbl) {
+                    log::debug!("[TAB_MANAGER] Deferring close of {} until active download completes", lbl);
+                    self.deferred_close_labels.lock().insert(lbl);
+                } else {
+                    let _ = wv.eval("try{window.stop();}catch(_){}");
+                    let _ = app_handle.run_on_main_thread(move || {
+                        if let Err(e) = wv.close() {
+                            log::error!("[TAB_MANAGER] Error closing webview: {}", e);
+                        }
+                    });
+                }
             }
         }
 
@@ -874,12 +1265,21 @@ impl TabManager {
 
     pub fn close_all_tabs(&self, window: &tauri::Window) -> Result<(), String> {
         let app_handle = window.app_handle().clone();
-        let labels: Vec<String> = {
+        let mut labels: Vec<String> = {
             let mut tabs_map = self.tabs.lock();
             let list = tabs_map.values().cloned().collect();
             tabs_map.clear();
             list
         };
+        {
+            let mut deferred = self.deferred_close_labels.lock();
+            for lbl in deferred.drain() {
+                if !labels.contains(&lbl) {
+                    labels.push(lbl);
+                }
+            }
+        }
+        self.active_downloads.lock().clear();
 
         {
             let mut active = self.active_tab_id.lock();
@@ -991,7 +1391,7 @@ impl TabManager {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_download_filename;
+    use super::{normalize_download_key, resolve_download_filename, TabManager};
     use std::path::Path;
     use url::Url;
 
@@ -1014,5 +1414,18 @@ mod tests {
         let url = Url::parse("https://example.com/files/c%2B%2B%20notes%3Av1.txt").unwrap();
         let dest = Path::new("");
         assert_eq!(resolve_download_filename(dest, &url), "c++ notes_v1.txt");
+    }
+
+    #[test]
+    fn tracks_active_downloads_case_insensitively_on_windows() {
+        let mgr = TabManager::new();
+        assert!(!mgr.has_active_downloads("tab-wv-1"));
+
+        mgr.mark_download_active("tab-wv-1", "C:\\Users\\Admin\\Downloads\\Report.PPTX");
+        assert!(mgr.has_active_downloads("tab-wv-1"));
+
+        let key = normalize_download_key("  c:\\users\\admin\\downloads\\report.pptx ");
+        assert_eq!(key, "c:\\users\\admin\\downloads\\report.pptx");
+        assert!(mgr.active_downloads.lock().get("tab-wv-1").unwrap().contains(&key));
     }
 }

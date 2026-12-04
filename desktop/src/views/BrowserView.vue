@@ -117,6 +117,7 @@
             v-model="inputUrl" 
             type="text" 
             placeholder="Введите URL-адрес или поисковый запрос..."
+            @keydown.escape="cancelUrlEdit"
             class="w-full bg-[#0d0d11] text-zinc-200 border border-zinc-800 rounded-xl pl-9 pr-24 py-1.5 focus:outline-none focus:border-zinc-600 text-xs transition-all placeholder-zinc-600 shadow-inner"
           >
           <span class="absolute right-3 text-[10px] font-mono text-emerald-500/80 select-none hidden sm:inline">
@@ -171,24 +172,89 @@
           </svg>
         </button>
 
-        <!-- Кнопка Загрузок (Downloads) -->
+        <!-- Кнопка Загрузок (Downloads) с круговым прогрессом и галочкой -->
         <button 
           ref="downloadBtnRef"
           @mousedown.stop.prevent="toggleDownloadsWidget" 
-          class="p-1.5 rounded-lg hover:bg-zinc-800 transition-colors relative flex items-center justify-center"
-          :class="isDownloadsOpen || sessionDownloads.length > 0 ? 'text-emerald-400 bg-zinc-800/40' : 'text-zinc-400 hover:text-zinc-100'"
-          title="Загрузки текущей сессии"
+          class="w-8 h-8 rounded-lg hover:bg-zinc-800 transition-colors relative flex items-center justify-center shrink-0"
+          :class="[
+            isDownloadsOpen || downloadProgressState.activeCount > 0 || downloadCompletionStatus === 'completed'
+              ? 'text-emerald-400 bg-zinc-800/40'
+              : downloadCompletionStatus === 'error'
+                ? 'text-red-400 bg-red-500/10'
+                : sessionDownloads.length > 0
+                  ? 'text-emerald-400'
+                  : 'text-zinc-400 hover:text-zinc-100'
+          ]"
+          :title="downloadButtonTitle"
         >
-          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+          <!-- Круговой прогресс загрузки / кольцо завершения -->
+          <svg
+            v-if="downloadProgressState.activeCount > 0 || downloadCompletionStatus"
+            viewBox="0 0 32 32"
+            class="w-7 h-7 absolute inset-0.5 pointer-events-none"
+            :class="{ 'dl-ring-spin': downloadProgressState.activeCount > 0 && downloadProgressState.indeterminate }"
+          >
+            <circle
+              cx="16"
+              cy="16"
+              r="13"
+              fill="none"
+              :stroke="downloadCompletionStatus === 'error' ? 'rgba(248, 113, 113, 0.25)' : 'rgba(16, 185, 129, 0.2)'"
+              stroke-width="2"
+            />
+            <circle
+              cx="16"
+              cy="16"
+              r="13"
+              fill="none"
+              :stroke="downloadCompletionStatus === 'error' ? '#f87171' : '#10b981'"
+              stroke-width="2"
+              stroke-linecap="round"
+              :stroke-dasharray="DOWNLOAD_RING_CIRCUMFERENCE"
+              :stroke-dashoffset="downloadRingOffset"
+              transform="rotate(-90 16 16)"
+              class="transition-[stroke-dashoffset] duration-150 ease-out"
+            />
           </svg>
+
+          <!-- Иконка статуса в центре кнопки -->
+          <svg
+            v-if="downloadCompletionStatus === 'completed'"
+            class="w-3.5 h-3.5 text-emerald-400 dl-check-pop"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.8" d="M5 13l4 4L19 7" />
+          </svg>
+          <svg
+            v-else-if="downloadCompletionStatus === 'error'"
+            class="w-3.5 h-3.5 text-red-400"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 8v4m0 4h.01" />
+          </svg>
+          <svg
+            v-else
+            class="w-3.5 h-3.5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+          </svg>
+
           <span 
             v-if="sessionDownloads.length > 0" 
-            class="absolute -top-1 -right-1 bg-emerald-500 text-zinc-950 font-bold text-[9px] min-w-4 h-4 px-1 rounded-full flex items-center justify-center shadow-lg animate-pulse"
+            class="absolute -top-1 -right-1 bg-emerald-500 text-zinc-950 font-bold text-[9px] min-w-4 h-4 px-1 rounded-full flex items-center justify-center shadow"
           >
-            {{ sessionDownloads.length }}
+            {{ downloadProgressState.activeCount > 0 ? downloadProgressState.activeCount : sessionDownloads.length }}
           </span>
         </button>
+        <span class="sr-only" aria-live="polite">{{ downloadAnnouncement }}</span>
 
         <!-- Кнопка Выхода (Вернуться в обычный браузер) -->
         <button 
@@ -205,26 +271,7 @@
       </div>
     </div>
 
-    <!-- ВЫЕЗЖАЮЩАЯ ПАНЕЛЬ ЗАГРУЗОК УДАЛЕНА И ПЕРЕНЕСЕНА В ВИДЖЕТ -->
-    <!-- ВСПЛЫВАЮЩИЙ БАННЕР СКАЧИВАНИЯ УДАЛЕН И ПЕРЕНЕСЕН В ВИДЖЕТ -->
-
-    <!-- АНИМИРОВАННЫЙ БАННЕР УСПЕШНОГО СКАЧИВАНИЯ -->
-    <div 
-      v-if="flyingItem" 
-      class="bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 text-zinc-950 px-4 py-1.5 text-xs font-bold flex items-center justify-between shadow-lg transition-all duration-300"
-    >
-      <div class="flex items-center space-x-2">
-        <div class="w-4 h-4 rounded-full bg-zinc-950/20 flex items-center justify-center animate-bounce">
-          <svg class="w-2.5 h-2.5 text-zinc-950" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M19 14l-7 7m0 0l-7-7m7 7V3" />
-          </svg>
-        </div>
-        <span>Файл сохранен: <span class="font-mono text-zinc-950 font-extrabold">{{ flyingItem.filename }}</span></span>
-      </div>
-      <button @mousedown.stop.prevent="openDownloadsWidget" class="underline text-[11px] hover:text-white transition-colors">
-        Посмотреть в загрузках →
-      </button>
-    </div>
+    <!-- ВЫЕЗЖАЮЩАЯ ПАНЕЛЬ ЗАГРУЗОК И ПОЛНОШИРИННЫЙ БАННЕР ПЕРЕНЕСЕНЫ В ИНДИКАТОР ТУЛБАРА И ВИДЖЕТ -->
 
       <!-- ПОЛОСА ПРОГРЕССА ЗАГРУЗКИ СТРАНИЦЫ -->
       <div
@@ -404,11 +451,66 @@ const handleGlobalKeydown = (e) => {
   }
 };
 
+const DOWNLOAD_RING_CIRCUMFERENCE = 2 * Math.PI * 13;
 const sessionDownloads = ref([]);
 const cachedDownloadsDir = ref('');
 const isDownloadsOpen = ref(false); // Used just for button active state
 const downloadBtnRef = ref(null);
-const flyingItem = ref(null);
+const downloadCompletionStatus = ref(null); // null | 'completed' | 'error'
+const lastCompletedFilename = ref('');
+const downloadAnnouncement = ref('');
+let downloadStatusTimer = null;
+
+const activeDownloads = computed(() =>
+  sessionDownloads.value.filter((d) => d.status === 'downloading')
+);
+
+const downloadProgressState = computed(() => {
+  const active = activeDownloads.value;
+  if (active.length === 0) {
+    return { activeCount: 0, indeterminate: false, percent: 0 };
+  }
+  let knownTotal = 0;
+  let knownReceived = 0;
+  let hasUnknown = false;
+  for (const d of active) {
+    if (d.totalBytes > 0) {
+      knownTotal += d.totalBytes;
+      knownReceived += Math.min(d.receivedBytes || 0, d.totalBytes);
+    } else {
+      hasUnknown = true;
+    }
+  }
+  if (knownTotal <= 0 || hasUnknown) {
+    const partial = knownTotal > 0 ? Math.round((knownReceived / knownTotal) * 100) : 0;
+    return { activeCount: active.length, indeterminate: true, percent: partial };
+  }
+  const pct = Math.max(4, Math.min(100, Math.round((knownReceived / knownTotal) * 100)));
+  return { activeCount: active.length, indeterminate: false, percent: pct };
+});
+
+const downloadRingOffset = computed(() => {
+  if (downloadCompletionStatus.value) return 0;
+  const pct = downloadProgressState.value.indeterminate
+    ? 28
+    : downloadProgressState.value.percent;
+  return DOWNLOAD_RING_CIRCUMFERENCE * (1 - pct / 100);
+});
+
+const downloadButtonTitle = computed(() => {
+  if (downloadProgressState.value.activeCount > 0) {
+    return downloadProgressState.value.indeterminate
+      ? `Загрузка файлов (${downloadProgressState.value.activeCount})`
+      : `Загрузка: ${downloadProgressState.value.percent}%`;
+  }
+  if (downloadCompletionStatus.value === 'completed' && lastCompletedFilename.value) {
+    return `Файл сохранён: ${lastCompletedFilename.value}`;
+  }
+  if (downloadCompletionStatus.value === 'error' && lastCompletedFilename.value) {
+    return `Ошибка загрузки: ${lastCompletedFilename.value}`;
+  }
+  return 'Загрузки текущей сессии';
+});
 
 const channel = new BroadcastChannel('downloads-channel');
 const syncDownloadsToWidget = () => {
@@ -417,27 +519,53 @@ const syncDownloadsToWidget = () => {
 
 const toggleDownloadsWidget = async () => {
   try {
-    const visible = await invoke('native_toggle_widget', { label: 'downloads-widget', width: 320, forceOpen: false });
+    const visible = await invoke('native_toggle_widget', { label: 'downloads-widget', width: 380, forceOpen: false });
     isDownloadsOpen.value = !!visible;
   } catch (err) {
     console.error('Ошибка переключения виджета загрузок:', err);
   }
 };
 
-const openDownloadsWidget = async () => {
-  try {
-    const visible = await invoke('native_toggle_widget', { label: 'downloads-widget', width: 320, forceOpen: true });
-    isDownloadsOpen.value = !!visible;
-  } catch (err) {
-    console.error('Ошибка открытия виджета загрузок:', err);
+const triggerDownloadCompletionFlash = (filename, success) => {
+  if (downloadStatusTimer) {
+    clearTimeout(downloadStatusTimer);
+    downloadStatusTimer = null;
   }
+  lastCompletedFilename.value = filename || '';
+  downloadCompletionStatus.value = success ? 'completed' : 'error';
+  downloadAnnouncement.value = success
+    ? `Файл сохранён: ${filename}`
+    : `Ошибка загрузки: ${filename}`;
+  downloadStatusTimer = setTimeout(() => {
+    downloadCompletionStatus.value = null;
+    downloadStatusTimer = null;
+  }, 4500);
 };
 
-const triggerFlyingAnimation = (filename) => {
-  flyingItem.value = { filename };
-  setTimeout(() => {
-    flyingItem.value = null;
-  }, 4000);
+const normalizePathKey = (p) => (p || '').trim().toLowerCase();
+
+const findDownloadEntry = (path, url, preferActive = true) => {
+  const pathKey = normalizePathKey(path);
+  if (pathKey) {
+    const exactActive = sessionDownloads.value.find(
+      (d) => normalizePathKey(d.path) === pathKey && d.status === 'downloading'
+    );
+    if (exactActive) return exactActive;
+    if (!preferActive) {
+      const exactAny = sessionDownloads.value.find((d) => normalizePathKey(d.path) === pathKey);
+      if (exactAny) return exactAny;
+    }
+  }
+  if (url) {
+    const byUrlActive = sessionDownloads.value.find(
+      (d) => d.url === url && d.status === 'downloading'
+    );
+    if (byUrlActive) return byUrlActive;
+  }
+  if (preferActive) {
+    return sessionDownloads.value.find((d) => d.status === 'downloading') || null;
+  }
+  return null;
 };
 
 const handleNewDownload = (data) => {
@@ -447,15 +575,21 @@ const handleNewDownload = (data) => {
   const item = {
     id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     filename: fileName,
-    url: data.url,
+    url: data.url || '',
     path: fullPath,
     time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    size: 'Загружается...'
+    status: 'downloading',
+    receivedBytes: 0,
+    totalBytes: 0,
   };
-  
+
   sessionDownloads.value.unshift(item);
+  if (downloadStatusTimer) {
+    clearTimeout(downloadStatusTimer);
+    downloadStatusTimer = null;
+    downloadCompletionStatus.value = null;
+  }
   syncDownloadsToWidget();
-  triggerFlyingAnimation(item.filename);
 };
 
 channel.onmessage = (e) => {
@@ -569,7 +703,7 @@ onMounted(async () => {
     const tab = browserStore.tabs.find(t => t.id === tabId);
     if (tab) {
       tab.isLoading = true;
-      if (browserStore.activeTabId === tabId && url && url !== 'about:blank' && document.activeElement !== urlInputRef.value) {
+      if (browserStore.activeTabId === tabId && url && url !== 'about:blank' && !isUrlInputFocused()) {
         inputUrl.value = formatDisplayUrl(url);
       }
     }
@@ -580,7 +714,7 @@ onMounted(async () => {
     const tab = browserStore.tabs.find(t => t.id === tabId);
     if (tab && url && url !== 'about:blank') {
       tab.url = url;
-      if (browserStore.activeTabId === tabId && document.activeElement !== urlInputRef.value) {
+      if (browserStore.activeTabId === tabId && !isUrlInputFocused()) {
         inputUrl.value = formatDisplayUrl(url);
       }
     }
@@ -596,7 +730,7 @@ onMounted(async () => {
         if (!url.startsWith('data:')) {
           tab.hasCommittedPage = true;
         }
-        if (browserStore.activeTabId === tabId && document.activeElement !== urlInputRef.value) {
+        if (browserStore.activeTabId === tabId && !isUrlInputFocused()) {
           inputUrl.value = formatDisplayUrl(url);
         }
       }
@@ -611,7 +745,7 @@ onMounted(async () => {
       if (url && url !== 'about:blank' && tab.hasCommittedPage) {
         tab.url = url;
       }
-      if (browserStore.activeTabId === tabId && url && url !== 'about:blank' && document.activeElement !== urlInputRef.value) {
+      if (browserStore.activeTabId === tabId && url && url !== 'about:blank' && !isUrlInputFocused()) {
         inputUrl.value = formatDisplayUrl(url);
       }
     }
@@ -661,22 +795,49 @@ onMounted(async () => {
     }
   }));
 
-  unlistenFns.push(await listen('webview-download-finished', (event) => {
-    const { url, success, path } = event.payload || {};
-    let dl = null;
-    if (path) {
-      dl = sessionDownloads.value.find((d) => d.path === path && d.size === 'Загружается...')
-        || sessionDownloads.value.find((d) => d.path === path);
-    }
-    if (!dl && url) {
-      dl = sessionDownloads.value.find((d) => d.url === url && d.size === 'Загружается...');
-    }
-    if (!dl) {
-      dl = sessionDownloads.value.find((d) => d.size === 'Загружается...');
-    }
+  unlistenFns.push(await listen('webview-download-progress', (event) => {
+    const { url, path, receivedBytes, totalBytes } = event.payload || {};
+    const dl = findDownloadEntry(path, url, true);
     if (dl) {
-      dl.size = success ? 'Завершено' : 'Ошибка';
+      if (typeof receivedBytes === 'number' && receivedBytes >= 0) {
+        dl.receivedBytes = Math.max(dl.receivedBytes || 0, receivedBytes);
+      }
+      if (typeof totalBytes === 'number' && totalBytes > 0) {
+        dl.totalBytes = Math.max(dl.totalBytes || 0, totalBytes);
+      }
+      if (path && !dl.path) {
+        dl.path = path;
+      }
+      syncDownloadsToWidget();
+    }
+  }));
+
+  unlistenFns.push(await listen('webview-download-finished', (event) => {
+    const { url, success, path, sizeBytes, receivedBytes, totalBytes } = event.payload || {};
+    const dl = findDownloadEntry(path, url, true) || findDownloadEntry(path, url, false);
+    if (dl) {
+      const wasDownloading = dl.status === 'downloading';
+      const resolvedSize = Math.max(
+        sizeBytes || 0,
+        totalBytes || 0,
+        receivedBytes || 0,
+        dl.totalBytes || 0,
+        dl.receivedBytes || 0
+      );
+      if (resolvedSize > 0) {
+        dl.totalBytes = resolvedSize;
+        if (success) {
+          dl.receivedBytes = resolvedSize;
+        }
+      }
+      if (!success && typeof receivedBytes === 'number' && receivedBytes > 0) {
+        dl.receivedBytes = Math.max(dl.receivedBytes || 0, receivedBytes);
+      }
       if (path) dl.path = path;
+      if (wasDownloading) {
+        dl.status = success ? 'completed' : 'error';
+        triggerDownloadCompletionFlash(dl.filename, !!success);
+      }
       syncDownloadsToWidget();
     }
   }));
@@ -690,6 +851,10 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  if (downloadStatusTimer) {
+    clearTimeout(downloadStatusTimer);
+    downloadStatusTimer = null;
+  }
   if (progressTimer) {
     clearInterval(progressTimer);
     progressTimer = null;
@@ -728,9 +893,16 @@ const formatDisplayUrl = (url) => {
   if (!url) return '';
   let display = url;
   if (display.startsWith('http://')) display = display.substring(7);
-  if (display.startsWith('https://')) display = display.substring(8);
+  else if (display.startsWith('https://')) display = display.substring(8);
   if (display.startsWith('www.')) display = display.substring(4);
-  if (display.endsWith('/')) display = display.substring(0, display.length - 1);
+  try {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/' && !parsed.search && !parsed.hash && display.endsWith('/')) {
+      display = display.slice(0, -1);
+    }
+  } catch (_) {
+    if (display.endsWith('/')) display = display.slice(0, -1);
+  }
   display = display.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
     try {
       const dec = decodeURIComponent(seq);
@@ -745,6 +917,16 @@ const urlInputRef = ref(null);
 const inputUrl = ref('');
 const startPageInput = ref('');
 const failedFavicons = ref(new Set());
+
+const isUrlInputFocused = () => document.hasFocus() && document.activeElement === urlInputRef.value;
+
+const cancelUrlEdit = () => {
+  urlInputRef.value?.blur();
+  const activeTab = browserStore.tabs.find(t => t.id === browserStore.activeTabId);
+  if (activeTab) {
+    inputUrl.value = formatDisplayUrl(activeTab.url || '');
+  }
+};
 
 // Tab drag-and-drop reordering
 const draggedTabIndex = ref(-1);
@@ -836,6 +1018,7 @@ watch(() => browserStore.activeTabId, async (newId) => {
 }, { immediate: true });
 
 const navigate = async () => {
+  urlInputRef.value?.blur();
   processNavigation(browserStore.activeTabId, inputUrl.value);
 };
 
@@ -954,3 +1137,41 @@ const handleLogout = async () => {
   await authStore.logout();
 };
 </script>
+
+<style scoped>
+@keyframes dl-ring-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes dl-check-scale {
+  0% {
+    transform: scale(0.6);
+    opacity: 0.3;
+  }
+  70% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.dl-ring-spin {
+  animation: dl-ring-rotate 1.1s linear infinite;
+}
+
+.dl-check-pop {
+  animation: dl-check-scale 0.28s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dl-ring-spin,
+  .dl-check-pop {
+    animation: none;
+  }
+}
+</style>

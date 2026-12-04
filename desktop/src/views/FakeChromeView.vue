@@ -140,6 +140,7 @@
               ref="urlInputRef"
               v-model="inputUrl" 
               type="text" 
+              @keydown.escape="cancelUrlEdit"
               class="w-full bg-transparent border-none outline-none text-zinc-100 text-[14px] placeholder-zinc-500 leading-[34px] ml-2 pr-7 -translate-y-[0px]"
             />
             <button type="button" class="text-[#e8eaed] hover:bg-[#545454] p-1.5 rounded-full absolute right-[8px] transition-colors">
@@ -274,7 +275,7 @@ const handleMenuAction = (action) => {
       addTab();
       break;
     case 'downloads':
-      invoke('native_toggle_widget', { label: 'downloads-widget', width: 320, forceOpen: true })
+      invoke('native_toggle_widget', { label: 'downloads-widget', width: 380, forceOpen: true })
         .then((v) => { isDownloadsOpen.value = !!v; })
         .catch(() => {});
       break;
@@ -379,7 +380,14 @@ const formatDisplayUrl = (url) => {
   else if (displayUrl.startsWith('https://')) displayUrl = displayUrl.replace('https://', '');
   else if (displayUrl.startsWith('http://www.')) displayUrl = displayUrl.replace('http://www.', '');
   else if (displayUrl.startsWith('http://')) displayUrl = displayUrl.replace('http://', '');
-  if (displayUrl.endsWith('/')) displayUrl = displayUrl.slice(0, -1);
+  try {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/' && !parsed.search && !parsed.hash && displayUrl.endsWith('/')) {
+      displayUrl = displayUrl.slice(0, -1);
+    }
+  } catch (_) {
+    if (displayUrl.endsWith('/')) displayUrl = displayUrl.slice(0, -1);
+  }
   displayUrl = displayUrl.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
     try {
       const dec = decodeURIComponent(seq);
@@ -389,6 +397,16 @@ const formatDisplayUrl = (url) => {
     }
   });
   return displayUrl;
+};
+
+const isUrlInputFocused = () => document.hasFocus() && document.activeElement === urlInputRef.value;
+
+const cancelUrlEdit = () => {
+  urlInputRef.value?.blur();
+  const activeTab = tabs.value.find(t => t.id === activeTabId.value);
+  if (activeTab) {
+    inputUrl.value = activeTab.isNewTab ? '' : formatDisplayUrl(activeTab.url || '');
+  }
 };
 
 const addTab = () => {
@@ -494,6 +512,7 @@ watch(() => activeTabId.value, async (newId, oldId) => {
 });
 
 const navigate = async () => {
+  urlInputRef.value?.blur();
   let url = inputUrl.value.trim();
   
   if (url.startsWith('372://')) {
@@ -594,7 +613,7 @@ onMounted(async () => {
     if (tab.isNewTab && !isGoogleHome) {
       tab.isNewTab = false;
     }
-    if (activeTabId.value === tabId && document.activeElement !== urlInputRef.value) {
+    if (activeTabId.value === tabId && !isUrlInputFocused()) {
       inputUrl.value = tab.isNewTab ? '' : formatDisplayUrl(rawUrl);
     }
   };
@@ -605,7 +624,7 @@ onMounted(async () => {
     const tab = tabs.value.find(t => t.id === tabId);
     if (tab) {
       tab.isLoading = true;
-      if (url && !tab.isNewTab && activeTabId.value === tabId && document.activeElement !== urlInputRef.value) {
+      if (url && !tab.isNewTab && activeTabId.value === tabId && !isUrlInputFocused()) {
         inputUrl.value = formatDisplayUrl(url);
       }
     }
