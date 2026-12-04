@@ -22,6 +22,11 @@
             <div 
               v-for="(tab, index) in tabs" 
               :key="tab.id" 
+              draggable="true"
+              @dragstart="onTabDragStart(index, $event)"
+              @dragover.prevent
+              @drop="onTabDrop(index)"
+              @dragend="draggedTabIndex = -1"
               class="flex items-end h-full relative tab-item mr-1 shrink"
               :class="[{ 'tab-entering': tab._animating }, index === 0 ? 'ml-3' : '']"
               style="width: 232px; min-width: 56px;"
@@ -37,7 +42,7 @@
                   <div class="absolute -right-3 bottom-0 w-3 h-3 bg-transparent rounded-bl-xl shadow-[-6px_6px_0_4px_#3c3c3c] z-[6] pointer-events-none"></div>
                 </template>
                 
-                <div class="flex items-center space-x-2 truncate pl-0 pr-1.5 -translate-x-[4px] -translate-y-[3px] z-[7] relative overflow-hidden">
+                <div class="flex items-center space-x-2 truncate pl-0 pr-1.5 -translate-x-[4px] -translate-y-[3px] z-[7] relative overflow-hidden pointer-events-none">
                   <div v-if="tab.isLoading" class="w-4 h-4 border-2 border-zinc-400 border-t-transparent rounded-full animate-spin shrink-0"></div>
                   
                   <svg v-else-if="tab.isNewTab" class="w-4 h-4 shrink-0 object-contain" viewBox="0 0 24 24" fill="#c7c7c7" :stroke="activeTabId === tab.id ? '#3c3c3c' : '#1f2020'" stroke-width="0.5" stroke-linejoin="round">
@@ -54,6 +59,7 @@
                 </div>
                 <button 
                   v-if="tabs.length > 1"
+                  draggable="false"
                   @mousedown.stop="closeTab(tab.id)"
                   class="text-[#e8eaed] hover:bg-[#ffffff]/20 rounded-full w-[20px] h-[20px] flex items-center justify-center transition-colors z-[7] relative -translate-y-[3px] shrink-0 ml-1 opacity-0 group-hover:opacity-100"
                   :class="activeTabId === tab.id ? '!opacity-100' : ''"
@@ -169,6 +175,11 @@
           class="absolute bottom-0 left-0 h-[2px] bg-[#3b82f6] transition-all duration-300 ease-out z-50"
           :style="{ width: progressWidth, opacity: authStore.transitionPhase === 'done' ? 0 : 1 }"
         ></div>
+        <div
+          v-else-if="pageLoadVisible"
+          class="absolute bottom-0 left-0 h-[2px] bg-[#8ab4f8] shadow-[0_0_8px_rgba(138,180,248,0.75)] transition-all duration-200 ease-out z-50 pointer-events-none"
+          :style="{ width: `${pageLoadPercent}%`, opacity: pageLoadPercent >= 100 ? 0 : 1 }"
+        ></div>
       </div>
     </div>
     
@@ -185,10 +196,10 @@ import { listen } from '@tauri-apps/api/event';
 import { useAuthStore } from '../stores/auth.store';
 import api from '../services/api';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { PhysicalPosition } from '@tauri-apps/api/dpi';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
 const updateAppTitle = (title) => {
+  if (authStore.isProxyReady) return;
   invoke('native_set_window_title', { title: `${title || 'Новая вкладка'} - Google Chrome` })
     .catch((e) => console.error(`Error setting title: ${e}`));
 };
@@ -276,25 +287,7 @@ const handleMenuAction = (action) => {
 const toggleMenuWidget = async () => {
   if (Date.now() - lastMenuWidgetCloseTime < 200) return;
   try {
-    const widget = await WebviewWindow.getByLabel('menu-widget');
-    if (widget) {
-      const isVisible = await widget.isVisible();
-      if (isVisible) {
-        await widget.hide();
-        isMenuOpen.value = false;
-      } else {
-        const mainWindow = getCurrentWindow();
-        const pos = await mainWindow.outerPosition();
-        const size = await mainWindow.outerSize();
-        
-        // Position at top-right near the 3 dots button
-        await widget.setPosition(new PhysicalPosition(pos.x + size.width - 320 - 10, pos.y + 85));
-        
-        await widget.show();
-        await widget.setFocus();
-        isMenuOpen.value = true;
-      }
-    }
+    isMenuOpen.value = !!(await invoke('native_toggle_widget', { label: 'menu-widget', width: 320 }));
   } catch (err) {
     console.error('Ошибка переключения виджета меню:', err);
   }
@@ -303,24 +296,7 @@ const toggleMenuWidget = async () => {
 const toggleDownloadsWidget = async () => {
   if (Date.now() - lastDownloadsWidgetCloseTime < 200) return;
   try {
-    const widget = await WebviewWindow.getByLabel('downloads-widget');
-    if (widget) {
-      const isVisible = await widget.isVisible();
-      if (isVisible) {
-        await widget.hide();
-        isDownloadsOpen.value = false;
-      } else {
-        const mainWindow = getCurrentWindow();
-        const pos = await mainWindow.outerPosition();
-        const size = await mainWindow.outerSize();
-        
-        await widget.setPosition(new PhysicalPosition(pos.x + size.width - 320 - 10, pos.y + 85));
-        
-        await widget.show();
-        await widget.setFocus();
-        isDownloadsOpen.value = true;
-      }
-    }
+    isDownloadsOpen.value = !!(await invoke('native_toggle_widget', { label: 'downloads-widget', width: 320 }));
   } catch (err) {
     console.error('Ошибка переключения виджета загрузок:', err);
   }
@@ -359,8 +335,67 @@ const scrollTabs = (delta) => {
   }
 };
 
-const tabs = ref([{ id: 'fake_tab_1', title: 'Новая вкладка', url: 'https://google.com', isLoading: true, isNewTab: true, favicon: '', _animating: false }]);
+const tabs = ref([{ id: 'fake_tab_1', title: 'Новая вкладка', url: 'https://google.com', isLoading: true, isNewTab: true, hasCommittedPage: false, openerTabId: null, favicon: '', _animating: false }]);
 const activeTabId = ref('fake_tab_1');
+
+// Tab drag-and-drop reordering
+const draggedTabIndex = ref(-1);
+const onTabDragStart = (index, event) => {
+  draggedTabIndex.value = index;
+  if (event?.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', String(index));
+  }
+};
+const onTabDrop = (toIndex) => {
+  const fromIndex = draggedTabIndex.value;
+  draggedTabIndex.value = -1;
+  if (fromIndex !== -1 && fromIndex !== toIndex && toIndex >= 0 && toIndex < tabs.value.length) {
+    const [moved] = tabs.value.splice(fromIndex, 1);
+    tabs.value.splice(toIndex, 0, moved);
+  }
+};
+
+// Page loading progress bar
+const pageLoadPercent = ref(0);
+const pageLoadVisible = ref(false);
+let pageLoadTimer = null;
+let pageLoadHideTimer = null;
+
+const isActiveFakeTabLoading = computed(() => {
+  const t = tabs.value.find(tab => tab.id === activeTabId.value);
+  return !!t?.isLoading;
+});
+
+watch(
+  isActiveFakeTabLoading,
+  (loading) => {
+    if (pageLoadTimer) {
+      clearInterval(pageLoadTimer);
+      pageLoadTimer = null;
+    }
+    if (pageLoadHideTimer) {
+      clearTimeout(pageLoadHideTimer);
+      pageLoadHideTimer = null;
+    }
+    if (loading) {
+      pageLoadPercent.value = 18;
+      pageLoadVisible.value = true;
+      pageLoadTimer = setInterval(() => {
+        if (pageLoadPercent.value < 88) {
+          pageLoadPercent.value = Math.min(88, pageLoadPercent.value + (90 - pageLoadPercent.value) * 0.16);
+        }
+      }, 220);
+    } else if (pageLoadVisible.value) {
+      pageLoadPercent.value = 100;
+      pageLoadHideTimer = setTimeout(() => {
+        pageLoadVisible.value = false;
+        pageLoadPercent.value = 0;
+      }, 220);
+    }
+  },
+  { immediate: true }
+);
 
 
 const formatDisplayUrl = (url) => {
@@ -376,7 +411,7 @@ const formatDisplayUrl = (url) => {
 
 const addTab = () => {
   const newId = `fake_tab_${Date.now()}`;
-  const newTab = { id: newId, title: 'Новая вкладка', url: 'https://google.com', isLoading: true, isNewTab: true, favicon: '', _animating: true };
+  const newTab = { id: newId, title: 'Новая вкладка', url: 'https://google.com', isLoading: true, isNewTab: true, hasCommittedPage: false, openerTabId: null, favicon: '', _animating: true };
   
   // Set active tab BEFORE pushing to avoid flicker: the new tab is already active when it appears
   activeTabId.value = newId;
@@ -386,7 +421,7 @@ const addTab = () => {
     // Remove animation flag after animation completes
     setTimeout(() => {
       newTab._animating = false;
-    }, 300);
+    }, 250);
     // Scroll new tab into view
     if (tabsContainerRef.value) {
       tabsContainerRef.value.scrollTo({ left: tabsContainerRef.value.scrollWidth, behavior: 'smooth' });
@@ -395,23 +430,28 @@ const addTab = () => {
   });
 };
 
-const closeTab = async (id) => {
+const closeTab = (id, preferOpener = false) => {
   if (tabs.value.length === 1) return; // don't close last tab
   const index = tabs.value.findIndex(t => t.id === id);
   if (index !== -1) {
-    try { await invoke('native_close_tab', { tabId: id }); } catch (_) {}
-    
-    // If closing the active tab, switch first to prevent flicker
+    const closingTab = tabs.value[index];
+    tabs.value.splice(index, 1);
+
     if (activeTabId.value === id) {
-      // Prefer next tab, fallback to previous
-      const newActive = tabs.value[index + 1] || tabs.value[Math.max(0, index - 1)];
-      if (newActive && newActive.id !== id) {
-        activeTabId.value = newActive.id;
+      let nextActive = null;
+      if (preferOpener && closingTab.openerTabId) {
+        nextActive = tabs.value.find(t => t.id === closingTab.openerTabId) || null;
+      }
+      if (!nextActive) {
+        nextActive = tabs.value[Math.min(index, tabs.value.length - 1)];
+      }
+      if (nextActive) {
+        activeTabId.value = nextActive.id;
       }
     }
-    
-    tabs.value.splice(index, 1);
+
     nextTick(() => checkScrollArrows());
+    invoke('native_close_tab', { tabId: id }).catch(() => {});
   }
 };
 
@@ -428,7 +468,18 @@ const authStore = useAuthStore();
 
 const goBack = () => invoke('native_go_back', { tabId: activeTabId.value }).catch(() => {});
 const goForward = () => invoke('native_go_forward', { tabId: activeTabId.value }).catch(() => {});
-const reloadTab = () => invoke('native_reload', { tabId: activeTabId.value }).catch(() => {});
+const reloadTab = () => {
+  const currentTab = tabs.value.find(t => t.id === activeTabId.value);
+  if (currentTab) {
+    currentTab.isLoading = true;
+    const reloadId = currentTab.id;
+    setTimeout(() => {
+      const t = tabs.value.find(x => x.id === reloadId);
+      if (t && t.isLoading) t.isLoading = false;
+    }, 15000);
+  }
+  invoke('native_reload', { tabId: activeTabId.value }).catch(() => {});
+};
 
 watch(() => activeTabId.value, async (newId, oldId) => {
   // Skip if same tab (prevents flicker on initial load and redundant switches)
@@ -518,25 +569,16 @@ const handleMainWindowMousedown = (e) => {
 };
 
 onMounted(async () => {
-  try {
-    if (!authStore.deviceId) {
-      await authStore.initDeviceId();
-    }
-    const deviceId = authStore.deviceId || 'unknown';
-    await api.post('/api/device/event', {
-      device_id: deviceId,
-      event_type: 'open',
-      browser_type: 'normal'
-    });
-  } catch (err) {
-    console.error('Failed to log device event:', err);
-  }
-
+  let lastSentHeight = -1;
   resizeObserver = new ResizeObserver((entries) => {
+    if (authStore.isProxyReady) return;
     for (let entry of entries) {
       if (entry.target === headerWrapper.value) {
-        let height = entry.contentRect.height;
-        invoke('native_update_top_bar_height', { height }).catch(() => {});
+        const height = entry.contentRect.height;
+        if (height > 0 && height !== lastSentHeight) {
+          lastSentHeight = height;
+          invoke('native_update_top_bar_height', { height }).catch(() => {});
+        }
       }
     }
   });
@@ -555,27 +597,30 @@ onMounted(async () => {
   const mainWindow = getCurrentWindow();
   unlistenListeners.push(await mainWindow.onMoved(closeAllWidgets));
   unlistenListeners.push(await mainWindow.onResized(closeAllWidgets));
-  unlistenListeners.push(await mainWindow.onFocusChanged(({ payload: focused }) => {
+  unlistenListeners.push(await mainWindow.onFocusChanged(() => {
     closeAllWidgets();
   }));
 
   window.addEventListener('mousedown', handleMainWindowMousedown);
 
   unlistenListeners.push(await listen('webview-loading', (event) => {
+    if (authStore.isProxyReady) return;
     const { tabId } = event.payload || {};
     const tab = tabs.value.find(t => t.id === tabId);
     if (tab) tab.isLoading = true;
   }));
 
   unlistenListeners.push(await listen('webview-loaded', (event) => {
+    if (authStore.isProxyReady) return;
     const p = event.payload || {};
     const tId = p.tabId || p.tab_id;
     const tab = tabs.value.find(t => t.id === tId);
     if (tab) {
       tab.isLoading = false;
-      if (p.url && !p.url.startsWith('data:')) {
+      if (p.url && p.url !== 'about:blank' && !p.url.startsWith('data:')) {
         tab.url = p.url;
-        
+        tab.hasCommittedPage = true;
+
         // Если это больше не главная страница Google (например, пошел поиск или другой сайт)
         const isGoogleHome = p.url.match(/^https?:\/\/(www\.)?google\.[a-z.]{2,6}\/?$/);
         if (tab.isNewTab && !isGoogleHome) {
@@ -584,16 +629,13 @@ onMounted(async () => {
 
         if (activeTabId.value === tId) {
           inputUrl.value = tab.isNewTab ? '' : formatDisplayUrl(p.url);
-          // Only switch native tab once fully loaded to prevent flash
-          invoke('native_switch_tab', { tabId: tId }).catch(() => {});
         }
-      } else if (activeTabId.value === tId) {
-         invoke('native_switch_tab', { tabId: tId }).catch(() => {});
       }
     }
   }));
 
   unlistenListeners.push(await listen('webview-title-changed', (event) => {
+    if (authStore.isProxyReady) return;
     const { tabId, tab_id, title } = event.payload || {};
     const tId = tabId || tab_id;
     const tab = tabs.value.find(t => t.id === tId);
@@ -608,6 +650,7 @@ onMounted(async () => {
   }));
 
   unlistenListeners.push(await listen('webview-favicon-changed', (event) => {
+    if (authStore.isProxyReady) return;
     const { tabId, tab_id, favicon } = event.payload || {};
     const tId = tabId || tab_id;
     const tab = tabs.value.find(t => t.id === tId);
@@ -618,7 +661,20 @@ onMounted(async () => {
     }
   }));
 
+  unlistenListeners.push(await listen('webview-download-started', (event) => {
+    if (authStore.isProxyReady) return;
+    const { tabId } = event.payload || {};
+    const tab = (tabId && tabs.value.find(t => t.id === tabId)) || null;
+    if (tab) {
+      tab.isLoading = false;
+      if (!tab.hasCommittedPage && tabs.value.length > 1) {
+        closeTab(tab.id, true);
+      }
+    }
+  }));
+
   unlistenListeners.push(await listen('webview-error', (event) => {
+    if (authStore.isProxyReady) return;
     const err = event.payload;
     console.warn(`[WebView2 Error]`, err);
     const currentTab = tabs.value.find(t => t.id === activeTabId.value);
@@ -626,16 +682,46 @@ onMounted(async () => {
   }));
 
   unlistenListeners.push(await listen('open-new-tab', (event) => {
+    if (authStore.isProxyReady) return;
     const { url } = event.payload || {};
     if (!url) return;
     const newId = `fake_tab_${Date.now()}`;
-    const newTab = { id: newId, title: 'Загрузка...', url: url, isLoading: true, isNewTab: false, favicon: '', _animating: true };
+    const newTab = { id: newId, title: 'Загрузка...', url: url, isLoading: true, isNewTab: false, hasCommittedPage: false, openerTabId: activeTabId.value, favicon: '', _animating: true };
     activeTabId.value = newId;
     tabs.value.push(newTab);
   }));
+
+  // Log open event in background without blocking listeners/observers
+  (async () => {
+    try {
+      if (!authStore.deviceId) {
+        await authStore.initDeviceId();
+      }
+      const deviceId = authStore.deviceId || 'unknown';
+      await api.post(
+        '/api/device/event',
+        {
+          device_id: deviceId,
+          event_type: 'open',
+          browser_type: 'normal'
+        },
+        { timeout: 3000 }
+      );
+    } catch (err) {
+      console.error('Failed to log device event:', err);
+    }
+  })();
 });
 
 onUnmounted(() => {
+  if (pageLoadTimer) {
+    clearInterval(pageLoadTimer);
+    pageLoadTimer = null;
+  }
+  if (pageLoadHideTimer) {
+    clearTimeout(pageLoadHideTimer);
+    pageLoadHideTimer = null;
+  }
   if (resizeObserver && headerWrapper.value) resizeObserver.unobserve(headerWrapper.value);
   if (tabsResizeObserver) tabsResizeObserver.disconnect();
   unlistenListeners.forEach(u => u());

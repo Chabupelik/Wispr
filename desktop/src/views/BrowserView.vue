@@ -6,7 +6,7 @@
       ref="headerWrapper" 
       v-show="!isFullscreen || isHeaderRevealed"
       @mouseleave="onHeaderMouseLeave"
-      class="flex flex-col w-full shrink-0 z-30 shadow-md"
+      class="flex flex-col w-full shrink-0 z-30 shadow-md relative"
     >
       <!-- 1. ПАНЕЛЬ ВКЛАДОК -->
     <div @mousedown="startDragging" class="flex items-center bg-[#0d0d10] px-2 pt-1.5 border-b border-zinc-800/80 relative z-20 shrink-0 w-full h-11">
@@ -17,17 +17,21 @@
 
       <div ref="tabsContainer" class="flex items-center overflow-x-auto scrollbar-hide flex-1 scroll-smooth" style="scrollbar-width: none; -ms-overflow-style: none;">
       <div 
-        v-for="tab in browserStore.tabs" 
+        v-for="(tab, index) in browserStore.tabs" 
         :key="tab.id"
-        @click="setActiveTab(tab.id)"
-        @mousedown.stop
-        class="flex items-center justify-between px-3 py-1.5 min-w-[64px] w-[192px] shrink text-xs cursor-pointer rounded-t-xl transition-all mr-1.5 group relative border-t border-x"
+        draggable="true"
+        @dragstart="onTabDragStart(index, $event)"
+        @dragover.prevent
+        @drop="onTabDrop(index)"
+        @dragend="draggedTabIndex = -1"
+        @mousedown.stop="setActiveTab(tab.id)"
+        class="flex items-center justify-between px-3 py-1.5 min-w-[64px] w-[192px] shrink text-xs cursor-pointer rounded-t-xl transition-colors duration-150 mr-1.5 group relative border-t border-x"
         :class="tab.id === browserStore.activeTabId 
           ? 'bg-[#15151b] text-zinc-100 border-zinc-700/80 shadow-sm font-medium' 
           : 'bg-[#0d0d10] text-zinc-500 border-transparent hover:bg-[#121217] hover:text-zinc-300'"
       >
-        <div class="flex items-center space-x-2 truncate pr-2">
-          <div v-if="tab.isLoading" class="w-3.5 h-3.5 border-2 border-zinc-400 border-t-transparent rounded-full animate-spin flex-shrink-0"></div>
+        <div class="flex items-center space-x-2 truncate pr-2 pointer-events-none">
+          <div v-if="tab.isLoading" class="w-3.5 h-3.5 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin flex-shrink-0"></div>
           
           <img 
             v-else-if="getTabFavicon(tab)" 
@@ -46,6 +50,8 @@
         </div>
 
         <button 
+          draggable="false"
+          @mousedown.stop
           @click.stop="closeTab(tab.id)" 
           class="text-zinc-500 hover:text-zinc-200 font-medium rounded-md w-4 h-4 flex items-center justify-center hover:bg-zinc-700/50 transition-colors"
         >
@@ -219,6 +225,17 @@
       </button>
     </div>
 
+      <!-- ПОЛОСА ПРОГРЕССА ЗАГРУЗКИ СТРАНИЦЫ -->
+      <div
+        v-show="progressVisible"
+        class="absolute bottom-0 left-0 right-0 h-[2px] bg-transparent pointer-events-none z-50 overflow-hidden"
+      >
+        <div
+          class="h-full bg-gradient-to-r from-emerald-500 via-teal-400 to-emerald-300 shadow-[0_0_8px_rgba(16,185,129,0.8)] transition-all duration-200 ease-out"
+          :style="{ width: `${progressPercent}%`, opacity: progressPercent >= 100 ? 0 : 1 }"
+        ></div>
+      </div>
+
     </div> <!-- END HEADER WRAPPER -->
 
     <!-- 3. СТАРТОВАЯ СТРАНИЦА (Отображается когда вкладка пустая) -->
@@ -265,9 +282,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAuthStore } from '../stores/auth.store';
 import { useBrowserStore } from '../stores/browser.store';
-import api from '../services/api';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { PhysicalPosition } from '@tauri-apps/api/dpi';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
 const updateAppTitle = (title) => {
@@ -407,25 +422,8 @@ const toggleDownloadsWidget = async () => {
     return; // Prevent immediate reopen if closed by blur
   }
   try {
-    const widget = await WebviewWindow.getByLabel('downloads-widget');
-    if (widget) {
-      const isVisible = await widget.isVisible();
-      if (isVisible) {
-        await widget.hide();
-        isDownloadsOpen.value = false;
-      } else {
-        const mainWindow = getCurrentWindow();
-        const pos = await mainWindow.outerPosition();
-        const size = await mainWindow.outerSize();
-        
-        // Move widget to top right corner of main window
-        await widget.setPosition(new PhysicalPosition(pos.x + size.width - 320 - 10, pos.y + 85));
-        
-        await widget.show();
-        await widget.setFocus();
-        isDownloadsOpen.value = true;
-      }
-    }
+    const visible = await invoke('native_toggle_widget', { label: 'downloads-widget', width: 320 });
+    isDownloadsOpen.value = !!visible;
   } catch (err) {
     console.error('Ошибка переключения виджета загрузок:', err);
   }
@@ -523,6 +521,13 @@ onMounted(async () => {
     invoke('native_navigate_tab', { tabId: activeTab.id, url: activeTab.url }).catch(console.error);
   }
   
+  let lastSentHeight = -1;
+  const sendTopBarHeight = (h) => {
+    if (h === lastSentHeight) return;
+    lastSentHeight = h;
+    invoke('native_update_top_bar_height', { height: h }).catch(console.error);
+  };
+
   // Инициализация ResizeObserver для передачи высоты Header'а в Rust
   resizeObserver = new ResizeObserver((entries) => {
     for (let entry of entries) {
@@ -532,9 +537,9 @@ onMounted(async () => {
           measuredHeaderHeight.value = height;
         }
         if (!isFullscreen.value || isHeaderRevealed.value) {
-          invoke('native_update_top_bar_height', { height }).catch(console.error);
+          sendTopBarHeight(height);
         } else {
-          invoke('native_update_top_bar_height', { height: 0 }).catch(console.error);
+          sendTopBarHeight(0);
         }
       }
     }
@@ -551,10 +556,10 @@ onMounted(async () => {
     isFullscreen.value = !!event.payload;
     if (isFullscreen.value) {
       isHeaderRevealed.value = false;
-      invoke('native_update_top_bar_height', { height: 0 }).catch(() => {});
+      sendTopBarHeight(0);
     } else {
       isHeaderRevealed.value = true;
-      invoke('native_update_top_bar_height', { height: measuredHeaderHeight.value || 84 }).catch(() => {});
+      sendTopBarHeight(measuredHeaderHeight.value || 84);
     }
   }));
 
@@ -570,7 +575,7 @@ onMounted(async () => {
     const tab = browserStore.tabs.find(t => t.id === tabId);
     if (tab) {
       tab.isLoading = true;
-      if (browserStore.activeTabId === tabId && url) {
+      if (browserStore.activeTabId === tabId && url && url !== 'about:blank') {
         inputUrl.value = formatDisplayUrl(url);
       }
     }
@@ -581,8 +586,13 @@ onMounted(async () => {
     const tab = browserStore.tabs.find(t => t.id === tabId);
     if (tab) {
       tab.isLoading = false;
-      tab.url = url;
-      if (browserStore.activeTabId === tabId) {
+      if (url && url !== 'about:blank') {
+        tab.url = url;
+        if (!url.startsWith('data:')) {
+          tab.hasCommittedPage = true;
+        }
+      }
+      if (browserStore.activeTabId === tabId && url && url !== 'about:blank') {
         inputUrl.value = formatDisplayUrl(url);
       }
     }
@@ -613,17 +623,54 @@ onMounted(async () => {
   unlistenFns.push(await listen('webview-download-started', (event) => {
     const { tabId, url, filename } = event.payload || {};
     handleNewDownload({ url, filename: filename || 'file' });
+
+    const targetTab = (tabId && browserStore.tabs.find(t => t.id === tabId)) || null;
+    if (targetTab) {
+      targetTab.isLoading = false;
+      if (!targetTab.hasCommittedPage) {
+        if (browserStore.tabs.length > 1) {
+          closeTab(targetTab.id, true);
+        } else {
+          targetTab.url = '';
+          targetTab.title = 'Новая вкладка';
+          if (browserStore.activeTabId === targetTab.id) {
+            inputUrl.value = '';
+          }
+          invoke('native_navigate_tab', { tabId: targetTab.id, url: '' }).catch(() => {});
+        }
+      }
+    }
+  }));
+
+  unlistenFns.push(await listen('webview-download-finished', (event) => {
+    const { url, success, path } = event.payload || {};
+    const dl = sessionDownloads.value.find(
+      (d) => (url && d.url === url && d.size === 'Загружается...') || d.size === 'Загружается...'
+    );
+    if (dl) {
+      dl.size = success ? 'Завершено' : 'Ошибка';
+      if (path) dl.path = path;
+      syncDownloadsToWidget();
+    }
   }));
 
   // Открытие новой вкладки по запросу из WebView (window.open / target=_blank)
   unlistenFns.push(await listen('open-new-tab', (event) => {
     const { url } = event.payload || {};
     if (!url) return;
-    browserStore.addTab(url);
+    browserStore.addTab(url, browserStore.activeTabId);
   }));
 });
 
 onUnmounted(() => {
+  if (progressTimer) {
+    clearInterval(progressTimer);
+    progressTimer = null;
+  }
+  if (progressHideTimer) {
+    clearTimeout(progressHideTimer);
+    progressHideTimer = null;
+  }
   if (tabResizeObserver) {
     tabResizeObserver.disconnect();
   }
@@ -670,6 +717,64 @@ const inputUrl = ref('');
 const startPageInput = ref('');
 const failedFavicons = ref(new Set());
 
+// Tab drag-and-drop reordering
+const draggedTabIndex = ref(-1);
+const onTabDragStart = (index, event) => {
+  draggedTabIndex.value = index;
+  if (event?.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', String(index));
+  }
+};
+const onTabDrop = (toIndex) => {
+  if (draggedTabIndex.value !== -1 && draggedTabIndex.value !== toIndex) {
+    browserStore.moveTab(draggedTabIndex.value, toIndex);
+  }
+  draggedTabIndex.value = -1;
+};
+
+// Top loading progress bar
+const progressPercent = ref(0);
+const progressVisible = ref(false);
+let progressTimer = null;
+let progressHideTimer = null;
+
+const isActiveTabLoading = computed(() => {
+  const activeTab = browserStore.tabs.find(t => t.id === browserStore.activeTabId);
+  return !!activeTab?.isLoading;
+});
+
+watch(
+  isActiveTabLoading,
+  (loading) => {
+    if (progressTimer) {
+      clearInterval(progressTimer);
+      progressTimer = null;
+    }
+    if (progressHideTimer) {
+      clearTimeout(progressHideTimer);
+      progressHideTimer = null;
+    }
+
+    if (loading) {
+      progressPercent.value = 18;
+      progressVisible.value = true;
+      progressTimer = setInterval(() => {
+        if (progressPercent.value < 88) {
+          progressPercent.value = Math.min(88, progressPercent.value + (90 - progressPercent.value) * 0.16);
+        }
+      }, 220);
+    } else if (progressVisible.value) {
+      progressPercent.value = 100;
+      progressHideTimer = setTimeout(() => {
+        progressVisible.value = false;
+        progressPercent.value = 0;
+      }, 220);
+    }
+  },
+  { immediate: true }
+);
+
 const isCurrentStartPage = computed(() => {
   const activeTab = browserStore.tabs.find(t => t.id === browserStore.activeTabId);
   return !activeTab || !activeTab.url || activeTab.url === '' || activeTab.url === 'about:blank';
@@ -680,6 +785,10 @@ watch(() => browserStore.activeTabId, async (newId) => {
   if (activeTab) {
     inputUrl.value = formatDisplayUrl(activeTab.url || '');
     startPageInput.value = '';
+    if (!activeTab.url || activeTab.url === 'about:blank') {
+      invoke('native_navigate_tab', { tabId: newId, url: '' }).catch(() => {});
+      return;
+    }
     try {
       await invoke('native_switch_tab', { tabId: newId });
       // Восстановить масштаб вкладки
@@ -746,26 +855,13 @@ const processNavigation = async (tabId, targetUrl) => {
   }
 };
 
-const setActiveTab = async (id) => {
+const setActiveTab = (id) => {
   browserStore.setActiveTab(id);
-  try {
-    await invoke('native_switch_tab', { tabId: id });
-  } catch (_) {}
 };
 
-const closeTab = async (id) => {
-  try {
-    await invoke('native_close_tab', { tabId: id });
-  } catch (_) {}
-  browserStore.closeTab(id);
-  const active = browserStore.tabs.find(t => t.id === browserStore.activeTabId);
-  if (active) {
-    if (!active.url || active.url === 'about:blank') {
-      try { await invoke('native_navigate_tab', { tabId: active.id, url: '' }); } catch (_) {}
-    } else {
-      try { await invoke('native_switch_tab', { tabId: active.id }); } catch (_) {}
-    }
-  }
+const closeTab = (id, preferOpener = false) => {
+  browserStore.closeTab(id, preferOpener);
+  invoke('native_close_tab', { tabId: id }).catch(() => {});
 };
 
 const goBack = () => {
@@ -777,6 +873,15 @@ const goForward = () => {
 };
 
 const reloadCurrentTab = () => {
+  const activeTab = browserStore.tabs.find(t => t.id === browserStore.activeTabId);
+  if (activeTab && activeTab.url && activeTab.url !== 'about:blank') {
+    activeTab.isLoading = true;
+    const reloadId = activeTab.id;
+    setTimeout(() => {
+      const current = browserStore.tabs.find(t => t.id === reloadId);
+      if (current && current.isLoading) current.isLoading = false;
+    }, 15000);
+  }
   invoke('native_reload', { tabId: browserStore.activeTabId }).catch(console.error);
 };
 

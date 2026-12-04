@@ -254,7 +254,7 @@ export const useAuthStore = defineStore('auth', () => {
             transitionPhase.value = 'morphing';
             setTimeout(() => {
                 transitionPhase.value = 'done';
-            }, 700);
+            }, 220);
             
             initSse();
 
@@ -284,39 +284,53 @@ export const useAuthStore = defineStore('auth', () => {
         }
     };
 
-    // Выход из сессии с зачисткой следов
+    // Выход из сессии с зачисткой следов (мгновенно в UI, очистка в фоне)
+    let isLoggingOut = false;
     const logout = async () => {
+        if (isLoggingOut) return;
+        isLoggingOut = true;
+
+        const prevToken = accessToken.value;
+        closeSse();
+        stopTokenRefreshLoop();
+        if (unlistenTunnelAuth) {
+            unlistenTunnelAuth();
+            unlistenTunnelAuth = null;
+        }
+
+        user.value = null;
+        accessToken.value = '';
+        refreshToken.value = '';
+        isProxyReady.value = false;
+        proxyInfo.value = null;
+        transitionPhase.value = 'idle';
+        delete axios.defaults.headers.common['Authorization'];
+
+        const browserStore = useBrowserStore();
+        if (browserStore && typeof browserStore.clearUserSession === 'function') {
+            browserStore.clearUserSession();
+        }
+
         try {
-            await axios.post(`${getDynamicApiBase()}/api/auth/logout`, {}, { timeout: 3000 });
-        } catch (e) {
-            console.error('Ошибка при выходе на сервере:', e);
+            await Promise.all([
+                invoke('native_close_all_tabs').catch((e) => console.error('native_close_all_tabs error:', e)),
+                invoke('stop_tunnel').catch((e) => console.error('stop_tunnel error:', e)),
+            ]);
         } finally {
-            try {
-                await invoke('native_close_all_tabs');
-                await invoke('stop_tunnel');
-            } catch (e) {
-                console.error('Tauri invoke error during logout: ', e);
-            }
+            isLoggingOut = false;
+        }
 
-
-            user.value = null;
-            accessToken.value = '';
-            refreshToken.value = '';
-            isProxyReady.value = false;
-            proxyInfo.value = null;
-            transitionPhase.value = 'idle';
-            delete axios.defaults.headers.common['Authorization'];
-            stopTokenRefreshLoop();
-            if (unlistenTunnelAuth) {
-                unlistenTunnelAuth();
-                unlistenTunnelAuth = null;
-            }
-
-            const browserStore = useBrowserStore();
-            if (browserStore && typeof browserStore.clearUserSession === 'function') {
-                browserStore.clearUserSession();
-            }
-            closeSse();
+        if (prevToken) {
+            axios
+                .post(
+                    `${getDynamicApiBase()}/api/auth/logout`,
+                    {},
+                    {
+                        headers: { Authorization: `Bearer ${prevToken}` },
+                        timeout: 1500,
+                    }
+                )
+                .catch(() => {});
         }
     };
 

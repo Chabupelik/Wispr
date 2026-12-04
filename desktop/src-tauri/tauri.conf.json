@@ -35,7 +35,8 @@
         "resizable": false,
         "shadow": false,
         "visible": false,
-        "incognito": true
+        "incognito": true,
+        "dragDropEnabled": false
       },
       {
         "label": "menu-widget",
@@ -50,7 +51,8 @@
         "resizable": false,
         "shadow": false,
         "visible": false,
-        "incognito": true
+        "incognito": true,
+        "dragDropEnabled": false
       },
       {
         "label": "find-widget",
@@ -66,7 +68,8 @@
         "shadow": false,
         "visible": false,
         "center": true,
-        "incognito": true
+        "incognito": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {

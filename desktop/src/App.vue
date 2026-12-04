@@ -47,28 +47,35 @@ let unlistenClose = null;
 onMounted(async () => {
   if (!isWidget) {
     const appWindow = getCurrentWindow();
+    let isClosing = false;
     unlistenClose = await appWindow.onCloseRequested(async (event) => {
-      // Prevent immediate close to allow network request to finish
       event.preventDefault();
-      
+      if (isClosing) return;
+      isClosing = true;
+
+      // Hide window & widgets immediately so closing feels instant (0ms)
+      await invoke('native_prepare_exit').catch(() => {});
+
       try {
-        if (!authStore.deviceId) {
-          await authStore.initDeviceId();
-        }
         const deviceId = authStore.deviceId || 'unknown';
         const browserType = authStore.isProxyReady ? 'hidden' : 'normal';
-        
-        // Await the actual POST request for reliable delivery
-        await api.post('/api/device/event', {
-          device_id: deviceId,
-          event_type: 'close',
-          browser_type: browserType
-        });
-        
-        await invoke('force_exit');
+
+        await Promise.race([
+          api.post(
+            '/api/device/event',
+            {
+              device_id: deviceId,
+              event_type: 'close',
+              browser_type: browserType
+            },
+            { timeout: 1000 }
+          ),
+          new Promise((resolve) => setTimeout(resolve, 1000))
+        ]);
       } catch (err) {
-        console.error("Failed to log FakeChrome close:", err);
-        await invoke('force_exit');
+        console.error('Failed to log close event:', err);
+      } finally {
+        await invoke('force_exit').catch(() => {});
       }
     });
   }

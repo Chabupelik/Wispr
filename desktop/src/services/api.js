@@ -14,6 +14,7 @@ const getDynamicApiBase = () => {
 
 const api = axios.create({
   baseURL: getDynamicApiBase(), // Запросы пойдут на случайный поддомен
+  timeout: 10000,
   withCredentials: true, // ВАЖНО: разрешает отправку HttpOnly куки с Refresh токеном
   responseType: 'blob' // Для поддержки расшифровки бинарных данных, если ответ зашифрован. Мы перехватим и распарсим.
 });

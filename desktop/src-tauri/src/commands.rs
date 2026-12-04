@@ -170,6 +170,41 @@ pub fn native_close_window(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
+pub fn native_prepare_exit(app: tauri::AppHandle) {
+    for lbl in ["downloads-widget", "menu-widget", "find-widget", "main"] {
+        if let Some(win) = app.get_webview_window(lbl) {
+            let _ = win.hide();
+        } else if let Some(win) = app.get_window(lbl) {
+            let _ = win.hide();
+        }
+    }
+}
+
+#[tauri::command]
+pub fn native_toggle_widget(app: tauri::AppHandle, label: String, width: i32) -> Result<bool, String> {
+    let widget = app
+        .get_webview_window(&label)
+        .ok_or_else(|| format!("Widget {} not found", label))?;
+
+    if widget.is_visible().unwrap_or(false) {
+        let _ = widget.hide();
+        return Ok(false);
+    }
+
+    if let Some(main_win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+        if let (Ok(pos), Ok(size)) = (main_win.outer_position(), main_win.outer_size()) {
+            let x = pos.x + (size.width as i32) - width - 10;
+            let y = pos.y + 85;
+            let _ = widget.set_position(tauri::PhysicalPosition::new(x, y));
+        }
+    }
+
+    let _ = widget.show();
+    let _ = widget.set_focus();
+    Ok(true)
+}
+
+#[tauri::command]
 pub fn native_set_window_title(app: tauri::AppHandle, title: String) {
     crate::browser::window::set_title(&app, &title);
 }

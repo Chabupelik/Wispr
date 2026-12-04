@@ -263,10 +263,12 @@ impl TabManager {
         let init_script = base_script.replace("{{TAB_ID_JSON}}", &t_id_ipc);
 
         let t_id_load = t_id.clone();
+        let t_id_dl = t_id.clone();
         let app_handle_new_win = app_handle.clone();
         let app_handle_nav = app_handle.clone();
         let builder = WebviewBuilder::new(&label, parsed_url)
             .incognito(true)
+            .disable_drag_drop_handler()
             .initialization_script(&init_script)
             .on_new_window(move |url, _features| {
                 log::debug!("[NEW_WINDOW] Requested URL: {}", url);
@@ -412,18 +414,20 @@ impl TabManager {
                     let _ = webview.emit(
                         "webview-download-started",
                         DlPayload {
-                            tabId: String::new(),
+                            tabId: t_id_dl.clone(),
                             url: url.to_string(),
                             filename: file_name,
                         },
                     );
                     true
                 }
-                tauri::webview::DownloadEvent::Finished { url: _, path, success } => {
+                tauri::webview::DownloadEvent::Finished { url, path, success } => {
                     log::debug!("[DOWNLOAD] Finished: success={}, path={:?}", success, path);
                     #[derive(serde::Serialize, Clone)]
                     #[allow(non_snake_case)]
                     struct DlFinishedPayload {
+                        tabId: String,
+                        url: String,
                         success: bool,
                         path: String,
                     }
@@ -431,6 +435,8 @@ impl TabManager {
                     let _ = webview.emit(
                         "webview-download-finished",
                         DlFinishedPayload {
+                            tabId: t_id_dl.clone(),
+                            url: url.to_string(),
                             success,
                             path: path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
                         },
@@ -518,30 +524,31 @@ impl TabManager {
     }
 
     pub fn close_tab(&self, window: &tauri::Window, tab_id: &str) -> Result<(), String> {
-        let app_handle = window.app_handle();
+        let app_handle = window.app_handle().clone();
         let label = {
             let mut tabs_map = self.tabs.lock();
             tabs_map.remove(tab_id)
         };
 
+        let mut active = self.active_tab_id.lock();
+        if active.as_deref() == Some(tab_id) {
+            *active = None;
+        }
+        drop(active);
+
         log::debug!("[TAB_MANAGER] Closing tab_id: {} -> label: {:?}", tab_id, label);
 
         if let Some(lbl) = label {
             if let Some(wv) = app_handle.get_webview(&lbl) {
-                log::debug!("[TAB_MANAGER] Found webview for label: {}. Destroying...", lbl);
+                let _ = wv.set_position(tauri::LogicalPosition::new(-10000.0, -10000.0));
                 let _ = wv.hide();
-                let _ = wv.close().map_err(|e| {
-                    log::error!("[TAB_MANAGER] Error closing webview: {}", e);
-                    e.to_string()
+                let _ = wv.eval("try{window.stop();}catch(_){}");
+                let _ = app_handle.run_on_main_thread(move || {
+                    if let Err(e) = wv.close() {
+                        log::error!("[TAB_MANAGER] Error closing webview: {}", e);
+                    }
                 });
-            } else {
-                log::warn!("[TAB_MANAGER] Webview for label {} not found in app_handle!", lbl);
             }
-        }
-
-        let mut active = self.active_tab_id.lock();
-        if active.as_deref() == Some(tab_id) {
-            *active = None;
         }
 
         Ok(())
@@ -562,7 +569,7 @@ impl TabManager {
     }
 
     pub fn close_all_tabs(&self, window: &tauri::Window) -> Result<(), String> {
-        let app_handle = window.app_handle();
+        let app_handle = window.app_handle().clone();
         let labels: Vec<String> = {
             let mut tabs_map = self.tabs.lock();
             let list = tabs_map.values().cloned().collect();
@@ -570,15 +577,28 @@ impl TabManager {
             list
         };
 
+        {
+            let mut active = self.active_tab_id.lock();
+            *active = None;
+        }
+
+        let mut webviews_to_close = Vec::with_capacity(labels.len());
         for lbl in labels {
             if let Some(wv) = app_handle.get_webview(&lbl) {
+                let _ = wv.set_position(tauri::LogicalPosition::new(-10000.0, -10000.0));
                 let _ = wv.hide();
-                let _ = wv.close();
+                let _ = wv.eval("try{window.stop();}catch(_){}");
+                webviews_to_close.push(wv);
             }
         }
 
-        let mut active = self.active_tab_id.lock();
-        *active = None;
+        if !webviews_to_close.is_empty() {
+            let _ = app_handle.run_on_main_thread(move || {
+                for wv in webviews_to_close {
+                    let _ = wv.close();
+                }
+            });
+        }
 
         Ok(())
     }
