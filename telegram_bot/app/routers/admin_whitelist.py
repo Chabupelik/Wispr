@@ -14,7 +14,9 @@ protect_admin_router(router)
 
 
 @router.callback_query(F.data.in_({"admin_ip", "admin_tg"}))
-async def show_whitelist_section(call: CallbackQuery, whitelist_service: WhitelistService) -> BotReply:
+async def show_whitelist_section(
+    call: CallbackQuery, whitelist_service: WhitelistService
+) -> BotReply:
     return whitelist_service.open_list(call.data)
 
 

@@ -84,8 +84,8 @@ class AdminService:
         text, kb = await self.build_users_page(page)
         return BotReply(edit=text, reply_markup=kb)
 
-    async def paginate_users(self, callback_data: str) -> BotReply:
-        page = int(callback_data.split(":", 1)[1])
+    async def paginate_users(self, callback_data: str | None) -> BotReply:
+        page = int((callback_data or "u_page:0").split(":", 1)[1])
         return await self.open_users(page)
 
     async def build_user_profile(self, user_id: str) -> tuple[str, InlineKeyboardMarkup] | None:
@@ -125,8 +125,8 @@ class AdminService:
         )
         return text, user_profile_keyboard(str(user["id"]))
 
-    async def view_user(self, callback_data: str) -> BotReply:
-        uid = callback_data.split(":", 1)[1]
+    async def view_user(self, callback_data: str | None) -> BotReply:
+        uid = (callback_data or "").split(":", 1)[1]
         profile = await self.build_user_profile(uid)
         if not profile:
             return BotReply(alert="Пользователь не найден", show_alert=True)
@@ -134,8 +134,8 @@ class AdminService:
         return BotReply(edit=text, reply_markup=kb)
 
     @staticmethod
-    def confirm_delete_app(callback_data: str) -> BotReply:
-        uid = callback_data.split(":", 1)[1]
+    def confirm_delete_app(callback_data: str | None) -> BotReply:
+        uid = (callback_data or "").split(":", 1)[1]
         return BotReply(
             edit=(
                 "⚠️ *Удалить браузер на устройстве безвозвратно?*\n\n"
@@ -144,8 +144,8 @@ class AdminService:
             reply_markup=delete_app_confirm_keyboard(uid),
         )
 
-    async def execute_delete_app(self, callback_data: str) -> BotReply:
-        uid = callback_data.split(":", 1)[1]
+    async def execute_delete_app(self, callback_data: str | None) -> BotReply:
+        uid = (callback_data or "").split(":", 1)[1]
         if await self.api_repo.send_command(uid, "del"):
             return BotReply(
                 alert="Команда отправлена! Браузер будет удалён.",
@@ -154,15 +154,17 @@ class AdminService:
             )
         return BotReply(alert="Ошибка отправки команды", show_alert=True)
 
-    async def delete_user(self, callback_data: str) -> BotReply:
-        uid = callback_data.split(":", 1)[1]
+    async def delete_user(self, callback_data: str | None) -> BotReply:
+        uid = (callback_data or "").split(":", 1)[1]
         if await self.api_repo.delete_user(uid):
             text, kb = await self.build_users_page(0)
-            return BotReply(alert="Пользователь удален!", show_alert=True, edit=text, reply_markup=kb)
+            return BotReply(
+                alert="Пользователь удален!", show_alert=True, edit=text, reply_markup=kb
+            )
         return BotReply(alert="Ошибка сервера", show_alert=True)
 
-    async def send_command(self, callback_data: str) -> BotReply:
-        _, cmd, uid = callback_data.split(":", 2)
+    async def send_command(self, callback_data: str | None) -> BotReply:
+        _, cmd, uid = (callback_data or "").split(":", 2)
         ok = await self.api_repo.send_command(uid, cmd)
         return BotReply(
             alert="Команда отправлена!" if ok else "Ошибка отправки команды",
@@ -170,8 +172,8 @@ class AdminService:
         )
 
     @staticmethod
-    def prompt_rename_user(callback_data: str) -> BotReply:
-        uid = callback_data.split(":", 1)[1]
+    def prompt_rename_user(callback_data: str | None) -> BotReply:
+        uid = (callback_data or "").split(":", 1)[1]
         return BotReply(
             state_data={"edit_user_id": uid},
             next_state=AdminStates.waiting_for_user_new_name,
@@ -180,7 +182,9 @@ class AdminService:
             auto_delete_delay=300,
         )
 
-    async def submit_rename_user(self, raw_name: str | None, state_data: dict[str, Any]) -> BotReply:
+    async def submit_rename_user(
+        self, raw_name: str | None, state_data: dict[str, Any]
+    ) -> BotReply:
         uid = state_data.get("edit_user_id", "")
         new_name = (raw_name or "").strip()
         ok = await self.api_repo.update_user(uid, new_name)
@@ -200,8 +204,8 @@ class AdminService:
         traffic_data = await self.api_repo.fetch_traffic()
         return traffic_data.get(user_id, {}).get("hwid")
 
-    async def prompt_user_hwid_name(self, callback_data: str) -> BotReply:
-        uid = callback_data.split(":", 1)[1]
+    async def prompt_user_hwid_name(self, callback_data: str | None) -> BotReply:
+        uid = (callback_data or "").split(":", 1)[1]
         hwid = await self.get_user_hwid(uid)
         if not hwid:
             return BotReply(alert="Нет известного HWID для этого пользователя", show_alert=True)
@@ -249,10 +253,14 @@ class AdminService:
             auto_delete_delay=300,
         )
 
-    async def submit_user_hwid_name(self, raw_name: str | None, state_data: dict[str, Any]) -> BotReply:
+    async def submit_user_hwid_name(
+        self, raw_name: str | None, state_data: dict[str, Any]
+    ) -> BotReply:
         return await self._save_hwid_name_reply(state_data.get("hwid_to_name", ""), raw_name)
 
-    async def submit_global_hwid_name(self, raw_name: str | None, state_data: dict[str, Any]) -> BotReply:
+    async def submit_global_hwid_name(
+        self, raw_name: str | None, state_data: dict[str, Any]
+    ) -> BotReply:
         return await self._save_hwid_name_reply(state_data.get("global_hwid_to_name", ""), raw_name)
 
     # ---- Device Events ----
@@ -285,13 +293,17 @@ class AdminService:
             text = f"📜 *Логи устройств*{filter_str}\nСтраница: {page + 1}/{total_pages}\n\n"
             for ev in page_events:
                 device_name = ev.get("device_name")
-                device_label = f"💻 {device_name}" if device_name else f"`{ev.get('device_id', 'Unknown')}`"
+                device_label = (
+                    f"💻 {device_name}" if device_name else f"`{ev.get('device_id', 'Unknown')}`"
+                )
                 event_type = str(ev.get("event_type", "Unknown")).upper()
                 browser_type = ev.get("browser_type", "Unknown")
                 username = ev.get("username")
                 created_at = format_msk_datetime(ev.get("created_at"))
 
-                type_emoji = "🟢" if event_type == "OPEN" else "🔴" if event_type == "CLOSE" else "🔑"
+                type_emoji = (
+                    "🟢" if event_type == "OPEN" else "🔴" if event_type == "CLOSE" else "🔑"
+                )
                 browser_str = "🕵️ Скрытый" if browser_type == "hidden" else "🌐 Обычный"
                 user_str = f"👤 {username}" if username else "👤 Без логина"
 
@@ -308,8 +320,10 @@ class AdminService:
         text, kb = await self.build_device_logs_page(0, None)
         return BotReply(state_data={"devlogs_filter_user": None}, edit=text, reply_markup=kb)
 
-    async def paginate_device_logs(self, callback_data: str, state_data: dict[str, Any]) -> BotReply:
-        page = int(callback_data.split(":", 1)[1])
+    async def paginate_device_logs(
+        self, callback_data: str | None, state_data: dict[str, Any]
+    ) -> BotReply:
+        page = int((callback_data or "admin_devlogsPage:0").split(":", 1)[1])
         text, kb = await self.build_device_logs_page(page, state_data.get("devlogs_filter_user"))
         return BotReply(edit=text, reply_markup=kb)
 
@@ -401,8 +415,10 @@ class AdminService:
         text, kb = await self.build_wisp_logs_page(0, None)
         return BotReply(state_data={"wisplogs_filter_user": None}, edit=text, reply_markup=kb)
 
-    async def paginate_wisp_logs(self, callback_data: str, state_data: dict[str, Any]) -> BotReply:
-        page = int(callback_data.split(":", 1)[1])
+    async def paginate_wisp_logs(
+        self, callback_data: str | None, state_data: dict[str, Any]
+    ) -> BotReply:
+        page = int((callback_data or "admin_wisplogsPage:0").split(":", 1)[1])
         text, kb = await self.build_wisp_logs_page(page, state_data.get("wisplogs_filter_user"))
         return BotReply(edit=text, reply_markup=kb)
 
@@ -477,7 +493,9 @@ class AdminService:
             }
             period_str = period_labels.get(period_name, "За всё время")
             user_str = (
-                filter_user if (filter_user and filter_user.lower() != "все") else "Все пользователи"
+                filter_user
+                if (filter_user and filter_user.lower() != "все")
+                else "Все пользователи"
             )
 
             text = (
@@ -522,9 +540,9 @@ class AdminService:
         )
 
     async def select_wisp_stats_period(
-        self, callback_data: str, state_data: dict[str, Any]
+        self, callback_data: str | None, state_data: dict[str, Any]
     ) -> BotReply:
-        period = callback_data.split(":", 1)[1]
+        period = (callback_data or "admin_wispstats_period:all").split(":", 1)[1]
         if period == "custom":
             return BotReply(
                 next_state=AdminStates.waiting_for_wispstats_period_custom,
@@ -556,9 +574,9 @@ class AdminService:
         )
 
     async def paginate_wisp_stats(
-        self, callback_data: str, state_data: dict[str, Any]
+        self, callback_data: str | None, state_data: dict[str, Any]
     ) -> BotReply:
-        page = int(callback_data.split(":", 1)[1])
+        page = int((callback_data or "admin_wispstatsPage:0").split(":", 1)[1])
         text, kb = await self.build_wisp_stats_page(
             page,
             filter_user=state_data.get("wispstats_user"),

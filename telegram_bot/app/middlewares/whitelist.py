@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from aiogram import BaseMiddleware, types
 
@@ -12,22 +13,24 @@ class WhitelistMiddleware(BaseMiddleware):
 
     async def __call__(
         self,
-        handler: Callable[[types.Message, dict[str, Any]], Awaitable[Any]],
-        event: types.Message,
+        handler: Callable[[types.TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: types.TelegramObject,
         data: dict[str, Any],
     ) -> Any:
-        if not event or not getattr(event, "from_user", None):
+        user = getattr(event, "from_user", None)
+        if not user:
             return await handler(event, data)
 
         whitelist_service: WhitelistService | None = data.get("whitelist_service")
-        user_id = str(event.from_user.id)
+        user_id = str(user.id)
 
         if whitelist_service and not whitelist_service.is_user_allowed(user_id):
             print(f"[FIREWALL BOT] Blocked message from unapproved ID: {user_id}")
-            try:
-                await event.answer("❌ У вас нет доступа к этому боту.")
-            except Exception:
-                pass
+            if isinstance(event, types.Message):
+                try:
+                    await event.answer("❌ У вас нет доступа к этому боту.")
+                except Exception:
+                    pass
             return None
 
         return await handler(event, data)

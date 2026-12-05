@@ -13,6 +13,10 @@ def get_username(message: types.Message) -> str:
     return message.from_user.username or f"tg_{message.from_user.id}"
 
 
+def get_user_id(message: types.Message) -> str:
+    return str(message.from_user.id) if message.from_user else "0"
+
+
 async def delete_messages_later(
     msg1: types.Message | None,
     msg2: types.Message | None = None,

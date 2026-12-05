@@ -4,6 +4,7 @@ import os
 from dataclasses import dataclass
 from functools import lru_cache
 
+
 @dataclass(frozen=True)
 class BotSettings:
     bot_token: str
@@ -16,9 +17,7 @@ class BotSettings:
 def get_settings() -> BotSettings:
     bot_token = os.getenv("BOT_TOKEN", "")
     api_base = (
-        os.getenv("API_URL", "http://backend:8080")
-        .replace("/api/auth/register", "")
-        .rstrip("/")
+        os.getenv("API_URL", "http://backend:8080").replace("/api/auth/register", "").rstrip("/")
     )
     api_secret = os.getenv("API_SECRET") or bot_token
     admin_id = str(os.getenv("ADMIN_ID") or "")

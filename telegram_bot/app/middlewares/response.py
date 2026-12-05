@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from aiogram import BaseMiddleware, types
 from aiogram.dispatcher.event.bases import UNHANDLED
@@ -75,7 +76,7 @@ class ResponseMiddleware(BaseMiddleware):
                 pass
 
         msg = call.message
-        if msg is None:
+        if not isinstance(msg, types.Message):
             return
 
         kwargs: dict[str, Any] = {}

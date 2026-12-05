@@ -49,9 +49,11 @@ class WhitelistService:
         lines = [f"`{tid}` - {tname or 'Без имени'}" for tid, tname in self.cached_tg_ids.items()]
         return text + "\n".join(lines)
 
-    def open_list(self, callback_data: str) -> BotReply:
-        type_name = callback_data.removeprefix("admin_")
-        return BotReply(edit=self.render_list_text(type_name), reply_markup=whitelist_keyboard(type_name))
+    def open_list(self, callback_data: str | None) -> BotReply:
+        type_name = (callback_data or "").removeprefix("admin_")
+        return BotReply(
+            edit=self.render_list_text(type_name), reply_markup=whitelist_keyboard(type_name)
+        )
 
     async def toggle_all(self, type_name: str) -> tuple[bool, str | None]:
         if type_name == "ip":
@@ -73,8 +75,8 @@ class WhitelistService:
             return True, "Значение ALL добавлено (фильтр ОТКЛЮЧЕН)"
         return False, None
 
-    async def toggle_all_action(self, callback_data: str) -> BotReply:
-        type_name = callback_data.split("_")[1]
+    async def toggle_all_action(self, callback_data: str | None) -> BotReply:
+        type_name = (callback_data or "").split("_")[1]
         ok, alert_msg = await self.toggle_all(type_name)
         return BotReply(
             edit=self.render_list_text(type_name),
@@ -84,8 +86,8 @@ class WhitelistService:
         )
 
     @staticmethod
-    def start_add(callback_data: str) -> BotReply:
-        type_name = callback_data.split("_")[1]
+    def start_add(callback_data: str | None) -> BotReply:
+        type_name = (callback_data or "").split("_")[1]
         if type_name == "ip":
             return BotReply(
                 state_data={"del_type": ""},
@@ -103,8 +105,8 @@ class WhitelistService:
         )
 
     @staticmethod
-    def start_delete(callback_data: str) -> BotReply:
-        type_name = callback_data.split("_")[1]
+    def start_delete(callback_data: str | None) -> BotReply:
+        type_name = (callback_data or "").split("_")[1]
         if type_name == "ip":
             return BotReply(
                 state_data={"del_type": "ip"},
