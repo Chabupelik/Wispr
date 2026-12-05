@@ -81,11 +81,7 @@ pub fn ensure_popup_owned(app: &tauri::AppHandle, popup: &tauri::WebviewWindow) 
         if let Some(main_win) = get_main_window(app) {
             if let (Ok(popup_hwnd), Ok(main_hwnd)) = (popup.hwnd(), main_win.hwnd()) {
                 unsafe {
-                    SetWindowLongPtrW(
-                        popup_hwnd.0 as isize,
-                        GWLP_HWNDPARENT,
-                        main_hwnd.0 as isize,
-                    );
+                    SetWindowLongPtrW(popup_hwnd.0 as isize, GWLP_HWNDPARENT, main_hwnd.0 as isize);
                 }
             }
         }
@@ -486,16 +482,31 @@ mod tests {
     fn detects_same_click_when_blur_and_toggle_match_within_threshold() {
         let now = Instant::now();
         let blur_at = now - Duration::from_millis(12);
-        assert!(is_popup_blur_same_click(blur_at, (1240, 58), (1243, 60), now));
+        assert!(is_popup_blur_same_click(
+            blur_at,
+            (1240, 58),
+            (1243, 60),
+            now
+        ));
     }
 
     #[test]
     fn rejects_same_click_when_cursor_moved_away_or_too_old() {
         let now = Instant::now();
         let recent = now - Duration::from_millis(15);
-        assert!(!is_popup_blur_same_click(recent, (400, 200), (1240, 58), now));
+        assert!(!is_popup_blur_same_click(
+            recent,
+            (400, 200),
+            (1240, 58),
+            now
+        ));
 
         let stale = now - Duration::from_millis(400);
-        assert!(!is_popup_blur_same_click(stale, (1240, 58), (1240, 58), now));
+        assert!(!is_popup_blur_same_click(
+            stale,
+            (1240, 58),
+            (1240, 58),
+            now
+        ));
     }
 }

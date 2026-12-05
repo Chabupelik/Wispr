@@ -64,7 +64,7 @@ export class AuthService {
 			return { status: "ok", user: { id: user.id, username: user.username } };
 		} catch (err) {
 			console.error("[AUTH] Error registering user", err);
-			throw new Error("Ошибка БД при регистрации (возможно имя уже занято)");
+			throw new Error("Ошибка БД при регистрации (возможно имя уже занято)", { cause: err });
 		}
 	}
 

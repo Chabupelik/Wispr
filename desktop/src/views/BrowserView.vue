@@ -691,7 +691,7 @@ onMounted(async () => {
     }
   }));
 
-  unlistenFns.push(await listen('show-fullscreen-header', (event) => {
+  unlistenFns.push(await listen('show-fullscreen-header', () => {
     if (isFullscreen.value && !isHeaderRevealed.value) {
       setHeaderVisible(true);
     }
@@ -1026,10 +1026,6 @@ const handleStartPageSearch = () => {
   processNavigation(browserStore.activeTabId, startPageInput.value);
 };
 
-const openUrlInActiveTab = (url) => {
-  processNavigation(browserStore.activeTabId, url);
-};
-
 const processNavigation = async (tabId, targetUrl) => {
   if (!targetUrl.trim()) return;
   
@@ -1109,7 +1105,7 @@ const getTabFavicon = (tab) => {
   try {
     const url = new URL(tab.url);
     return `https://www.google.com/s2/favicons?domain=${url.hostname}&sz=128`;
-  } catch (e) {
+  } catch (_e) {
     return null;
   }
 };
@@ -1128,7 +1124,7 @@ const extractHostname = (urlStr) => {
   try {
     const u = new URL(urlStr);
     return u.hostname.replace('www.', '');
-  } catch (e) {
+  } catch (_e) {
     return urlStr;
   }
 };

@@ -84,7 +84,12 @@ extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
     fn GetAsyncKeyState(v_key: i32) -> i16;
     fn GetLastError() -> u32;
-    fn GetMessageW(lp_msg: *mut MSG, h_wnd: isize, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+    fn GetMessageW(
+        lp_msg: *mut MSG,
+        h_wnd: isize,
+        w_msg_filter_min: u32,
+        w_msg_filter_max: u32,
+    ) -> i32;
     fn TranslateMessage(lp_msg: *const MSG) -> i32;
     fn DispatchMessageW(lp_msg: *const MSG) -> isize;
 }
@@ -114,7 +119,10 @@ unsafe fn is_our_app(fg_hwnd: isize) -> bool {
     let mut main_hwnd = MAIN_HWND.load(Ordering::SeqCst);
     if main_hwnd == 0 {
         if let Some(app) = APP_HANDLE.get() {
-            if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+            if let Some(win) = app
+                .get_window("main")
+                .or_else(|| app.windows().into_values().next())
+            {
                 if let Ok(hwnd) = win.hwnd() {
                     main_hwnd = hwnd.0 as isize;
                     MAIN_HWND.store(main_hwnd, Ordering::SeqCst);
@@ -178,7 +186,8 @@ unsafe extern "system" fn hook_proc(n_code: i32, w_param: usize, l_param: isize)
                         if let Some(app) = APP_HANDLE.get() {
                             let app_clone = app.clone();
                             let _ = app.run_on_main_thread(move || {
-                                let _ = crate::browser::window::toggle_fullscreen_hotkey(&app_clone);
+                                let _ =
+                                    crate::browser::window::toggle_fullscreen_hotkey(&app_clone);
                             });
                         }
                     }
@@ -202,7 +211,8 @@ unsafe extern "system" fn hook_proc(n_code: i32, w_param: usize, l_param: isize)
                         if let Some(app) = APP_HANDLE.get() {
                             let app_clone = app.clone();
                             let _ = app.run_on_main_thread(move || {
-                                let _ = crate::browser::window::exit_fullscreen_if_active(&app_clone);
+                                let _ =
+                                    crate::browser::window::exit_fullscreen_if_active(&app_clone);
                             });
                         }
                     }
@@ -219,7 +229,10 @@ pub fn start(app: tauri::AppHandle) {
     {
         let _ = APP_HANDLE.set(app.clone());
 
-        if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+        if let Some(win) = app
+            .get_window("main")
+            .or_else(|| app.windows().into_values().next())
+        {
             if let Ok(hwnd) = win.hwnd() {
                 MAIN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
             }
@@ -227,24 +240,25 @@ pub fn start(app: tauri::AppHandle) {
 
         std::thread::Builder::new()
             .name("keyboard_hook".to_string())
-            .spawn(move || {
-                unsafe {
-                    let thread_id = GetCurrentThreadId();
-                    HOOK_THREAD_ID.store(thread_id, Ordering::SeqCst);
+            .spawn(move || unsafe {
+                let thread_id = GetCurrentThreadId();
+                HOOK_THREAD_ID.store(thread_id, Ordering::SeqCst);
 
-                    let hmod = GetModuleHandleW(std::ptr::null());
-                    let hook = SetWindowsHookExW(13, Some(hook_proc), hmod, 0);
-                    if hook != 0 {
-                        HOOK.store(hook, Ordering::SeqCst);
-                    } else {
-                        log::warn!("[KEYBOARD_HOOK] SetWindowsHookExW failed: error={}", GetLastError());
-                    }
+                let hmod = GetModuleHandleW(std::ptr::null());
+                let hook = SetWindowsHookExW(13, Some(hook_proc), hmod, 0);
+                if hook != 0 {
+                    HOOK.store(hook, Ordering::SeqCst);
+                } else {
+                    log::warn!(
+                        "[KEYBOARD_HOOK] SetWindowsHookExW failed: error={}",
+                        GetLastError()
+                    );
+                }
 
-                    let mut msg = std::mem::zeroed();
-                    while GetMessageW(&mut msg, 0, 0, 0) > 0 {
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
+                let mut msg = std::mem::zeroed();
+                while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
             })
             .ok();

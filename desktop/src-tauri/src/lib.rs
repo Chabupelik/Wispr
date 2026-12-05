@@ -91,10 +91,19 @@ pub fn run() {
                 )?;
 
                 log::info!("=== WISP DIAGNOSTIC START ===");
-                log::info!("[CONFIG] VITE_API_BASE = {}", option_env!("VITE_API_BASE").unwrap_or("<не задан>"));
-                log::info!("[CONFIG] VITE_API_DOMAIN = {}", option_env!("VITE_API_DOMAIN").unwrap_or("<не задан>"));
+                log::info!(
+                    "[CONFIG] VITE_API_BASE = {}",
+                    option_env!("VITE_API_BASE").unwrap_or("<не задан>")
+                );
+                log::info!(
+                    "[CONFIG] VITE_API_DOMAIN = {}",
+                    option_env!("VITE_API_DOMAIN").unwrap_or("<не задан>")
+                );
                 log::info!("[CONFIG] LOCAL_PROXY_PORT = {}", proxy_port);
-                log::info!("[CONFIG] VITE_UPSTREAM_PROXY = {}", option_env!("VITE_UPSTREAM_PROXY").unwrap_or("<не задан — прямое соединение>"));
+                log::info!(
+                    "[CONFIG] VITE_UPSTREAM_PROXY = {}",
+                    option_env!("VITE_UPSTREAM_PROXY").unwrap_or("<не задан — прямое соединение>")
+                );
                 log::info!("[CONFIG] AUTH_KEY_EXCHANGE = SPAKE2 (Ed25519 + HKDF-SHA256)");
                 log::info!("=== WISP DIAGNOSTIC END ===");
             }
@@ -182,7 +191,9 @@ pub fn run() {
                 tauri::WindowEvent::Resized(_) => {
                     let app = window.app_handle();
                     crate::browser::window::hide_all_popups(app);
-                    let win = app.get_window("main").or_else(|| app.windows().into_values().next());
+                    let win = app
+                        .get_window("main")
+                        .or_else(|| app.windows().into_values().next());
                     if let Some(main_win) = win {
                         let tab_mgr = app.state::<TabManager>();
                         tab_mgr.sync_main_window_geometry(&main_win);

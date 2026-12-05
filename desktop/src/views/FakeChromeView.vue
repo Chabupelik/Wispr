@@ -240,7 +240,7 @@ const getTabFavicon = (tab) => {
     try {
       const url = new URL(tab.url);
       return `https://www.google.com/s2/favicons?domain=${url.hostname}&sz=128`;
-    } catch (e) {
+    } catch (_e) {
       return null;
     }
   }

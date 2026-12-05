@@ -99,7 +99,11 @@ impl LoopbackProxyServer {
 
     pub fn set_mode(&self, new_mode: ProxyMode) {
         let mut guard = self.mode.lock();
-        log::info!("[LOOPBACK PROXY] Смена режима: {:?} -> {:?}", *guard, new_mode);
+        log::info!(
+            "[LOOPBACK PROXY] Смена режима: {:?} -> {:?}",
+            *guard,
+            new_mode
+        );
         *guard = new_mode;
     }
 
@@ -178,7 +182,10 @@ async fn read_initial_http_request(
 
         let search_start = read_len.saturating_sub(3);
         read_len += n;
-        if let Some(pos) = buf[search_start..read_len].windows(4).position(|w| w == b"\r\n\r\n") {
+        if let Some(pos) = buf[search_start..read_len]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+        {
             let header_end = search_start + pos + 4;
             buf.truncate(read_len);
             return Ok((buf, header_end));
@@ -240,14 +247,24 @@ async fn handle_client_connection(
                         .await;
                     }
                     Err(e) => {
-                        log::error!("[LOOPBACK TUNNEL] Ошибка создания WISP-стрима для {}:{}: {}", host, port, e);
+                        log::error!(
+                            "[LOOPBACK TUNNEL] Ошибка создания WISP-стрима для {}:{}: {}",
+                            host,
+                            port,
+                            e
+                        );
                         client_stream
                             .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                             .await?;
                     }
                 },
                 Err(reason) => {
-                    log::warn!("[LOOPBACK TUNNEL] CONNECT {}:{} ЗАБЛОКИРОВАН — WISP недоступен: {}", host, port, reason);
+                    log::warn!(
+                        "[LOOPBACK TUNNEL] CONNECT {}:{} ЗАБЛОКИРОВАН — WISP недоступен: {}",
+                        host,
+                        port,
+                        reason
+                    );
                     client_stream
                         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                         .await?;
@@ -270,7 +287,12 @@ async fn handle_client_connection(
                     .await;
                 }
                 Err(e) => {
-                    log::error!("[LOOPBACK] Upstream connection failed for {}:{}: {}", host, port, e);
+                    log::error!(
+                        "[LOOPBACK] Upstream connection failed for {}:{}: {}",
+                        host,
+                        port,
+                        e
+                    );
                     let _ = client_stream
                         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                         .await;
@@ -295,22 +317,24 @@ async fn handle_client_connection(
         let (host, port) = parse_http_target(target, &request_str);
 
         match current_mode {
-            ProxyMode::Tunnel => match get_live_wisp_client(&wisp_ref) {
-                Ok(wisp_client) => match wisp_client.create_stream(&host, port).await {
-                    Ok(mut wisp_stream) => {
-                        wisp_stream.write_all(&buf[..n]).await?;
-                        wisp_stream.flush().await?;
-                        let _ = tokio::io::copy_bidirectional_with_sizes(
-                            &mut client_stream,
-                            &mut wisp_stream,
-                            COPY_BUF_SIZE,
-                            COPY_BUF_SIZE,
-                        )
-                        .await;
-                    }
-                    Err(e) => {
-                        log::error!("[LOOPBACK TUNNEL] Ошибка создания HTTP WISP-стрима для {}:{}: {}", host, port, e);
-                        send_502_error(
+            ProxyMode::Tunnel => {
+                match get_live_wisp_client(&wisp_ref) {
+                    Ok(wisp_client) => {
+                        match wisp_client.create_stream(&host, port).await {
+                            Ok(mut wisp_stream) => {
+                                wisp_stream.write_all(&buf[..n]).await?;
+                                wisp_stream.flush().await?;
+                                let _ = tokio::io::copy_bidirectional_with_sizes(
+                                    &mut client_stream,
+                                    &mut wisp_stream,
+                                    COPY_BUF_SIZE,
+                                    COPY_BUF_SIZE,
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                log::error!("[LOOPBACK TUNNEL] Ошибка создания HTTP WISP-стрима для {}:{}: {}", host, port, e);
+                                send_502_error(
                             &mut client_stream,
                             &format!(
                                 "Не удалось установить туннельное соединение к <b>{}:{}</b>.<br>Ошибка: {}",
@@ -318,21 +342,28 @@ async fn handle_client_connection(
                             ),
                         )
                         .await?;
+                            }
+                        }
                     }
-                },
-                Err(reason) => {
-                    log::warn!("[LOOPBACK TUNNEL] HTTP {}:{} ЗАБЛОКИРОВАН — WISP недоступен: {}", host, port, reason);
-                    send_502_error(
-                        &mut client_stream,
-                        &format!(
-                            "Защищённый туннель к VPS не установлен.<br>Причина: {}<br>\
+                    Err(reason) => {
+                        log::warn!(
+                            "[LOOPBACK TUNNEL] HTTP {}:{} ЗАБЛОКИРОВАН — WISP недоступен: {}",
+                            host,
+                            port,
+                            reason
+                        );
+                        send_502_error(
+                            &mut client_stream,
+                            &format!(
+                                "Защищённый туннель к VPS не установлен.<br>Причина: {}<br>\
                              Запрос к <b>{}:{}</b> отклонён для защиты вашего реального IP.",
-                            reason, host, port
-                        ),
-                    )
-                    .await?;
+                                reason, host, port
+                            ),
+                        )
+                        .await?;
+                    }
                 }
-            },
+            }
             ProxyMode::Transparent => {
                 let mut direct_stream = connect_upstream(host.as_str(), port).await?;
                 direct_stream.write_all(&buf[..n]).await?;
@@ -354,7 +385,10 @@ fn parse_host_port(target: &str, default_port: u16) -> (String, u16) {
     let trimmed = target.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
         if let Some((host, port_part)) = rest.split_once("]:") {
-            return (host.to_string(), port_part.parse::<u16>().unwrap_or(default_port));
+            return (
+                host.to_string(),
+                port_part.parse::<u16>().unwrap_or(default_port),
+            );
         }
         return (rest.trim_end_matches(']').to_string(), default_port);
     }
@@ -399,22 +433,33 @@ async fn connect_upstream(host: &str, port: u16) -> std::io::Result<TcpStream> {
                     }
                 })
                 .await
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Proxy connect timeout"))??;
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "Proxy connect timeout")
+                })??;
 
                 let _ = stream.set_nodelay(true);
 
-                let connect_req = format!("CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n", host, port, host, port);
+                let connect_req = format!(
+                    "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
+                    host, port, host, port
+                );
                 stream.write_all(connect_req.as_bytes()).await?;
 
                 let mut buf = [0u8; 8192];
                 let mut read_len = 0;
                 loop {
                     if read_len >= buf.len() {
-                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Proxy response too large"));
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "Proxy response too large",
+                        ));
                     }
                     let n = stream.read(&mut buf[read_len..]).await?;
                     if n == 0 {
-                        return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "Proxy closed connection"));
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "Proxy closed connection",
+                        ));
                     }
                     read_len += n;
                     if buf[..read_len].windows(4).any(|w| w == b"\r\n\r\n") {
@@ -423,7 +468,9 @@ async fn connect_upstream(host: &str, port: u16) -> std::io::Result<TcpStream> {
                 }
                 let response = String::from_utf8_lossy(&buf[..read_len]);
                 let status_line = response.lines().next().unwrap_or("");
-                if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
+                if !status_line.starts_with("HTTP/1.1 200")
+                    && !status_line.starts_with("HTTP/1.0 200")
+                {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::ConnectionRefused,
                         format!("Proxy returned error: {}", status_line),
@@ -436,7 +483,9 @@ async fn connect_upstream(host: &str, port: u16) -> std::io::Result<TcpStream> {
 
     let stream = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Upstream connect timeout"))??;
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "Upstream connect timeout")
+        })??;
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }
@@ -447,20 +496,38 @@ mod tests {
 
     #[test]
     fn parse_host_port_handles_ipv4_domain_and_ipv6() {
-        assert_eq!(parse_host_port("example.com:443", 80), ("example.com".to_string(), 443));
-        assert_eq!(parse_host_port("example.com", 443), ("example.com".to_string(), 443));
-        assert_eq!(parse_host_port("[::1]:8443", 443), ("::1".to_string(), 8443));
-        assert_eq!(parse_host_port("[2001:db8::1]", 443), ("2001:db8::1".to_string(), 443));
+        assert_eq!(
+            parse_host_port("example.com:443", 80),
+            ("example.com".to_string(), 443)
+        );
+        assert_eq!(
+            parse_host_port("example.com", 443),
+            ("example.com".to_string(), 443)
+        );
+        assert_eq!(
+            parse_host_port("[::1]:8443", 443),
+            ("::1".to_string(), 8443)
+        );
+        assert_eq!(
+            parse_host_port("[2001:db8::1]", 443),
+            ("2001:db8::1".to_string(), 443)
+        );
     }
 
     #[test]
     fn parse_http_target_extracts_url_or_host_header() {
         assert_eq!(
-            parse_http_target("http://api.example.com:8080/v1/test", "GET http://api.example.com:8080/v1/test HTTP/1.1\r\n\r\n"),
+            parse_http_target(
+                "http://api.example.com:8080/v1/test",
+                "GET http://api.example.com:8080/v1/test HTTP/1.1\r\n\r\n"
+            ),
             ("api.example.com".to_string(), 8080)
         );
         assert_eq!(
-            parse_http_target("/index.html", "GET /index.html HTTP/1.1\r\nHost: [::1]:9090\r\n\r\n"),
+            parse_http_target(
+                "/index.html",
+                "GET /index.html HTTP/1.1\r\nHost: [::1]:9090\r\n\r\n"
+            ),
             ("::1".to_string(), 9090)
         );
     }
@@ -470,7 +537,9 @@ mod tests {
         let server = LoopbackProxyServer::start(0).await.unwrap();
         server.set_mode(ProxyMode::Tunnel);
 
-        let mut client = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", server.port))
+            .await
+            .unwrap();
         client
             .write_all(b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n")
             .await

@@ -208,10 +208,19 @@ mod tests {
 
         clean_stale_cache_dirs_for_pid(&root, 0);
 
-        assert!(!stale_dir.exists(), "stale session directory should be removed");
-        assert!(!secret_file.exists(), "shredded cookie file should be removed");
+        assert!(
+            !stale_dir.exists(),
+            "stale session directory should be removed"
+        );
+        assert!(
+            !secret_file.exists(),
+            "shredded cookie file should be removed"
+        );
         #[cfg(windows)]
-        assert!(alive_file.exists(), "active session directory for live PID should remain");
+        assert!(
+            alive_file.exists(),
+            "active session directory for live PID should remain"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

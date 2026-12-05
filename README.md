@@ -98,7 +98,7 @@
 ├── backend/                  # Fastify API (api/v1, repositories, schemas, models, services, migrations) и тесты
 ├── desktop/                  # Десктопный клиент (Vue 3 фронтенд + Rust/Tauri src-tauri)
 ├── telegram_bot/             # Telegram-бот (routers, services, repositories, middlewares, filters, keyboards, schemas, states, pyproject.toml, tests)
-├── .github/workflows/        # CI (ruff/mypy/pytest, backend, vite build) и автодеплой на VPS
+├── .github/workflows/        # CI (bot: ruff/mypy/compile/pytest; backend: eslint/test; desktop: eslint/rustfmt) и автодеплой на VPS
 ├── docker-compose.yml        # Сервисы db, redis, backend (127.0.0.1:9000 -> 8080) и bot
 ├── Dockerfile                # Образ backend на node:18-alpine
 ├── .env.example              # Шаблон переменных окружения сервера
@@ -167,10 +167,11 @@
 
 ```bash
 cargo test --manifest-path desktop/src-tauri/Cargo.toml
-npm --prefix desktop run build
-npm --prefix backend test
+cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check
+npm --prefix desktop run lint
+npm --prefix backend run lint && npm --prefix backend test
 pip install -r telegram_bot/requirements.txt -r telegram_bot/requirements-dev.txt
-(cd telegram_bot && ruff check . && ruff format --check . && mypy app && python -m pytest -v)
+(cd telegram_bot && ruff check . && ruff format --check . && mypy app && python -m compileall -q app tests && python -m pytest -v)
 ```
 
 ---

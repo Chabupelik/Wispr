@@ -214,15 +214,13 @@ export const useAuthStore = defineStore('auth', () => {
     // Вход через zero-knowledge SPAKE2 обмен по коду из Telegram (id-секрет)
     const loginWithOtp = async (code) => {
         const currentGen = ++authGeneration;
-        let authCode = code;
         try {
             clearMorphTimer();
             transitionPhase.value = 'authenticating';
             await initDeviceId();
             if (currentGen !== authGeneration) return false;
 
-            const { identity, point } = await invoke('spake2_begin', { code: authCode });
-            authCode = '';
+            const { identity, point } = await invoke('spake2_begin', { code });
             if (currentGen !== authGeneration) {
                 await invoke('crypto_clear_session').catch(() => {});
                 return false;
@@ -329,7 +327,6 @@ export const useAuthStore = defineStore('auth', () => {
 
             return true;
         } catch (error) {
-            authCode = '';
             console.error('Ошибка входа через SPAKE2:', error);
             await invoke('crypto_clear_session').catch(() => {});
             if (currentGen === authGeneration) {

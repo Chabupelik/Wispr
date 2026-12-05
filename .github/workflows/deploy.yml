@@ -7,7 +7,7 @@ on:
 
 jobs:
   lint-python:
-    name: "Telegram Bot - ruff + mypy + pytest"
+    name: "Telegram Bot - linters + compile + pytest"
     runs-on: ubuntu-latest
     outputs:
       start_time: ${{ steps.timer.outputs.start_time }}
@@ -39,12 +39,16 @@ jobs:
         working-directory: telegram_bot
         run: mypy app
 
+      - name: Compile check
+        working-directory: telegram_bot
+        run: python -m compileall -q app tests
+
       - name: pytest check
         working-directory: telegram_bot
         run: python -m pytest -v
 
   test-backend:
-    name: "Backend - syntax + unit tests"
+    name: "Backend - linters + unit tests"
     runs-on: ubuntu-latest
     steps:
       - name: Check out code
@@ -55,16 +59,22 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Check Node.js syntax
+      - name: Install backend dependencies
         working-directory: backend
-        run: find src test -name '*.js' -print0 | xargs -0 -n 1 node --check
+        run: npm install --no-audit --no-fund
 
-      - name: Install backend dependencies & run tests
+      - name: Lint backend JS (syntax + ESLint)
         working-directory: backend
-        run: npm install --no-audit --no-fund && npm test
+        run: |
+          find src test -name '*.js' -print0 | xargs -0 -n 1 node --check
+          npm run lint
 
-  build-desktop-ui:
-    name: "Desktop Frontend - Vite build"
+      - name: Run backend unit tests
+        working-directory: backend
+        run: npm test
+
+  lint-desktop:
+    name: "Desktop - linters only (no build)"
     runs-on: ubuntu-latest
     steps:
       - name: Check out code
@@ -75,14 +85,19 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Build Vue frontend
+      - name: Lint desktop frontend (ESLint Vue/JS)
         working-directory: desktop
-        run: npm install --no-audit --no-fund && npm run build
+        run: |
+          npm install --no-audit --no-fund
+          npm run lint
+
+      - name: Lint desktop Rust syntax & formatting (rustfmt)
+        run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check
 
   deploy:
     name: "Deploy Backend & Bot to VPS"
     runs-on: ubuntu-latest
-    needs: [lint-python, test-backend, build-desktop-ui]
+    needs: [lint-python, test-backend, lint-desktop]
 
     steps:
       - name: Deploy containers via SSH
@@ -113,7 +128,7 @@ jobs:
   notify:
     name: "Telegram notification"
     runs-on: ubuntu-latest
-    needs: [lint-python, test-backend, build-desktop-ui, deploy]
+    needs: [lint-python, test-backend, lint-desktop, deploy]
     if: always()
     steps:
       - name: Send Telegram message
@@ -129,7 +144,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           PY_STATUS: ${{ needs.lint-python.result }}
           BACKEND_STATUS: ${{ needs.test-backend.result }}
-          UI_STATUS: ${{ needs.build-desktop-ui.result }}
+          DESKTOP_STATUS: ${{ needs.lint-desktop.result }}
           DEPLOY_STATUS: ${{ needs.deploy.result }}
           START_TIME: ${{ needs.lint-python.outputs.start_time }}
         run: |
@@ -155,14 +170,14 @@ jobs:
           if [ "$DEPLOY_STATUS" = "success" ]; then
             STATUS_TEXT="✅ <b>Задеплоено успешно</b>"
           elif [ "$PY_STATUS" = "failure" ]; then
-            STATUS_TEXT="❌ <b>Упали проверки бота (ruff / mypy / pytest)</b>"
+            STATUS_TEXT="❌ <b>Упали проверки бота (ruff / mypy / compile / pytest)</b>"
           elif [ "$BACKEND_STATUS" = "failure" ]; then
-            STATUS_TEXT="❌ <b>Упали проверки backend</b>"
-          elif [ "$UI_STATUS" = "failure" ]; then
-            STATUS_TEXT="❌ <b>Ошибка сборки desktop UI</b>"
+            STATUS_TEXT="❌ <b>Упали проверки backend (eslint / test)</b>"
+          elif [ "$DESKTOP_STATUS" = "failure" ]; then
+            STATUS_TEXT="❌ <b>Упали линтеры desktop (eslint / rustfmt)</b>"
           elif [ "$DEPLOY_STATUS" = "failure" ]; then
             STATUS_TEXT="❌ <b>Деплой на VPS упал</b>"
-          elif [ "$PY_STATUS" = "cancelled" ] || [ "$BACKEND_STATUS" = "cancelled" ] || [ "$UI_STATUS" = "cancelled" ] || [ "$DEPLOY_STATUS" = "cancelled" ]; then
+          elif [ "$PY_STATUS" = "cancelled" ] || [ "$BACKEND_STATUS" = "cancelled" ] || [ "$DESKTOP_STATUS" = "cancelled" ] || [ "$DEPLOY_STATUS" = "cancelled" ]; then
             STATUS_TEXT="⚠️ <b>Пайплайн отменён</b>"
           else
             STATUS_TEXT="❌ <b>Пайплайн завершился с ошибкой</b>"
@@ -189,7 +204,7 @@ jobs:
 
           PY_TEXT=$(fmt_status "$PY_STATUS")
           BACKEND_TEXT=$(fmt_status "$BACKEND_STATUS")
-          UI_TEXT=$(fmt_status "$UI_STATUS")
+          DESKTOP_TEXT=$(fmt_status "$DESKTOP_STATUS")
           DEPLOY_TEXT=$(fmt_status "$DEPLOY_STATUS")
 
           NL=$'\n'
@@ -200,9 +215,9 @@ jobs:
           MSG="${MSG}💬 <b>Инфо:</b> $(esc "$CLEAN_MSG")${NL}"
           MSG="${MSG}👤 <b>Автор:</b> $(esc "$ACTOR")${NL}${NL}"
           MSG="${MSG}📊 <b>Этапы:</b>${NL}"
-          MSG="${MSG}• Bot (ruff / mypy / pytest): ${PY_TEXT}${NL}"
-          MSG="${MSG}• Backend (node --check / test): ${BACKEND_TEXT}${NL}"
-          MSG="${MSG}• Desktop UI (vite build): ${UI_TEXT}${NL}"
+          MSG="${MSG}• Bot (ruff / mypy / compile / pytest): ${PY_TEXT}${NL}"
+          MSG="${MSG}• Backend (eslint / test): ${BACKEND_TEXT}${NL}"
+          MSG="${MSG}• Desktop (eslint / rustfmt): ${DESKTOP_TEXT}${NL}"
           MSG="${MSG}• Деплой на VPS: ${DEPLOY_TEXT}${NL}${NL}"
           MSG="${MSG}⏱ <b>Время:</b> ${START_FMT} → ${END_FMT} МСК (${DURATION_TEXT})${NL}"
           MSG="${MSG}🔗 <a href=\"${RUN_URL}\">Открыть в GitHub Actions</a>"

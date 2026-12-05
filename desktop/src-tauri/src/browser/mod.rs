@@ -9,7 +9,11 @@ use tauri::{Emitter, Manager, WebviewBuilder, WebviewUrl};
 use url::Url;
 
 fn decode_percent_if_utf8(input: &str) -> String {
-    if !input.as_bytes().windows(3).any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit()) {
+    if !input
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
+    {
         return input.to_string();
     }
     match urlencoding::decode(input) {
@@ -171,9 +175,7 @@ unsafe fn emit_native_download_finished(
     let rec = rec_raw.max(0);
 
     let disk_size = if success && !final_path.is_empty() {
-        std::fs::metadata(&final_path)
-            .map(|m| m.len() as i64)
-            .ok()
+        std::fs::metadata(&final_path).map(|m| m.len() as i64).ok()
     } else {
         None
     };
@@ -257,22 +259,27 @@ pub fn attach_webview2_native_handlers(webview: &tauri::Webview, tab_id: Option<
                         if !status.WasKeyDown.as_bool() {
                             let app_clone = app_acc.clone();
                             let _ = app_acc.run_on_main_thread(move || {
-                                let _ = crate::browser::window::toggle_fullscreen_hotkey(&app_clone);
+                                let _ =
+                                    crate::browser::window::toggle_fullscreen_hotkey(&app_clone);
                             });
                         }
                     } else if vk == 0x1B && !any_modifier_key_down() {
                         let is_fs = crate::browser::window::IS_FULLSCREEN.load(Ordering::SeqCst);
                         if is_fs {
                             let mut elem_fs = BOOL::default();
-                            let html5_fs = (core_acc.ContainsFullScreenElement(&mut elem_fs).is_ok()
-                                && elem_fs.as_bool())
-                                || crate::browser::window::CONTAINS_HTML5_FULLSCREEN.load(Ordering::SeqCst);
+                            let html5_fs =
+                                (core_acc.ContainsFullScreenElement(&mut elem_fs).is_ok()
+                                    && elem_fs.as_bool())
+                                    || crate::browser::window::CONTAINS_HTML5_FULLSCREEN
+                                        .load(Ordering::SeqCst);
                             if !html5_fs {
                                 let _ = args.SetHandled(true);
                                 if !status.WasKeyDown.as_bool() {
                                     let app_clone = app_acc.clone();
                                     let _ = app_acc.run_on_main_thread(move || {
-                                        let _ = crate::browser::window::exit_fullscreen_if_active(&app_clone);
+                                        let _ = crate::browser::window::exit_fullscreen_if_active(
+                                            &app_clone,
+                                        );
                                     });
                                 }
                             }
@@ -390,22 +397,23 @@ pub fn attach_webview2_native_handlers(webview: &tauri::Webview, tab_id: Option<
                 let mut fs_token = 0i64;
                 let app_fs = app.clone();
                 let _ = core_wv.add_ContainsFullScreenElementChanged(
-                    &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |wv, _args| {
-                        if let Some(wv) = wv {
-                            let mut is_fs = BOOL::default();
-                            if wv.ContainsFullScreenElement(&mut is_fs).is_ok() {
-                                let active = is_fs.as_bool();
-                                let app_clone = app_fs.clone();
-                                let _ = app_fs.run_on_main_thread(move || {
-                                    crate::browser::window::handle_html5_fullscreen_change(
-                                        &app_clone,
-                                        active,
-                                    );
-                                });
+                    &ContainsFullScreenElementChangedEventHandler::create(Box::new(
+                        move |wv, _args| {
+                            if let Some(wv) = wv {
+                                let mut is_fs = BOOL::default();
+                                if wv.ContainsFullScreenElement(&mut is_fs).is_ok() {
+                                    let active = is_fs.as_bool();
+                                    let app_clone = app_fs.clone();
+                                    let _ = app_fs.run_on_main_thread(move || {
+                                        crate::browser::window::handle_html5_fullscreen_change(
+                                            &app_clone, active,
+                                        );
+                                    });
+                                }
                             }
-                        }
-                        Ok(())
-                    })),
+                            Ok(())
+                        },
+                    )),
                     &mut fs_token,
                 );
 
@@ -484,37 +492,41 @@ pub fn attach_webview2_native_handlers(webview: &tauri::Webview, tab_id: Option<
                             let finished_prog = Arc::clone(&finished_once);
                             let last_emit_prog = Arc::clone(&last_emit_ms);
                             let _ = op.add_BytesReceivedChanged(
-                                &BytesReceivedChangedEventHandler::create(Box::new(move |op_cb, _| {
-                                    if finished_prog.load(Ordering::SeqCst) {
-                                        return Ok(());
-                                    }
-                                    if let Some(op_cb) = op_cb {
-                                        let mut rec_raw = 0i64;
-                                        let _ = op_cb.BytesReceived(&mut rec_raw);
-                                        let rec = rec_raw.max(0);
-
-                                        let mut tot_raw = 0i64;
-                                        let _ = op_cb.TotalBytesToReceive(&mut tot_raw);
-                                        let tot = tot_raw.max(0);
-
-                                        let now = now_epoch_ms();
-                                        let prev = last_emit_prog.load(Ordering::Relaxed);
-                                        if now.saturating_sub(prev) >= 100 || (tot > 0 && rec >= tot) {
-                                            last_emit_prog.store(now, Ordering::Relaxed);
-                                            let _ = app_prog.emit(
-                                                "webview-download-progress",
-                                                DlProgressPayload {
-                                                    tabId: tid_prog.clone(),
-                                                    url: url_prog.clone(),
-                                                    path: path_prog.clone(),
-                                                    receivedBytes: rec,
-                                                    totalBytes: tot,
-                                                },
-                                            );
+                                &BytesReceivedChangedEventHandler::create(Box::new(
+                                    move |op_cb, _| {
+                                        if finished_prog.load(Ordering::SeqCst) {
+                                            return Ok(());
                                         }
-                                    }
-                                    Ok(())
-                                })),
+                                        if let Some(op_cb) = op_cb {
+                                            let mut rec_raw = 0i64;
+                                            let _ = op_cb.BytesReceived(&mut rec_raw);
+                                            let rec = rec_raw.max(0);
+
+                                            let mut tot_raw = 0i64;
+                                            let _ = op_cb.TotalBytesToReceive(&mut tot_raw);
+                                            let tot = tot_raw.max(0);
+
+                                            let now = now_epoch_ms();
+                                            let prev = last_emit_prog.load(Ordering::Relaxed);
+                                            if now.saturating_sub(prev) >= 100
+                                                || (tot > 0 && rec >= tot)
+                                            {
+                                                last_emit_prog.store(now, Ordering::Relaxed);
+                                                let _ = app_prog.emit(
+                                                    "webview-download-progress",
+                                                    DlProgressPayload {
+                                                        tabId: tid_prog.clone(),
+                                                        url: url_prog.clone(),
+                                                        path: path_prog.clone(),
+                                                        receivedBytes: rec,
+                                                        totalBytes: tot,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        Ok(())
+                                    },
+                                )),
                                 &mut bytes_token,
                             );
 
@@ -580,10 +592,11 @@ pub fn attach_webview2_native_handlers(webview: &tauri::Webview, tab_id: Option<
 }
 
 pub fn attach_main_webview_handlers(app: &tauri::AppHandle) {
-    if let Some(wv) = app
-        .get_webview("main")
-        .or_else(|| app.webview_windows().get("main").map(|w| w.as_ref().clone()))
-    {
+    if let Some(wv) = app.get_webview("main").or_else(|| {
+        app.webview_windows()
+            .get("main")
+            .map(|w| w.as_ref().clone())
+    }) {
         attach_webview2_native_handlers(&wv, None);
     }
 }
@@ -594,7 +607,10 @@ fn unique_download_path(dir: &std::path::Path, filename: &str) -> (std::path::Pa
         return (candidate, filename.to_string());
     }
     let path = std::path::Path::new(filename);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
     let ext = path.extension().and_then(|s| s.to_str());
     for i in 1..1000 {
         let next_name = match ext {
@@ -637,12 +653,16 @@ impl TabManager {
             return;
         }
         let mut map = self.active_downloads.lock();
-        map.entry(webview_label.to_string()).or_default().insert(key);
+        map.entry(webview_label.to_string())
+            .or_default()
+            .insert(key);
     }
 
     pub fn has_active_downloads(&self, webview_label: &str) -> bool {
         let map = self.active_downloads.lock();
-        map.get(webview_label).map(|s| !s.is_empty()).unwrap_or(false)
+        map.get(webview_label)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
     }
 
     pub fn mark_download_finished(
@@ -724,9 +744,19 @@ impl TabManager {
         self.sync_main_window_geometry(window);
     }
 
-    pub fn create_or_navigate_tab(&self, window: &tauri::Window, tab_id: &str, target_url: &str) -> Result<(), String> {
+    pub fn create_or_navigate_tab(
+        &self,
+        window: &tauri::Window,
+        tab_id: &str,
+        target_url: &str,
+    ) -> Result<(), String> {
         let label = format!("tab-wv-{}", tab_id);
-        log::debug!("[TAB_MANAGER] create_or_navigate_tab: tab_id={}, target_url={}, label={}", tab_id, target_url, label);
+        log::debug!(
+            "[TAB_MANAGER] create_or_navigate_tab: tab_id={}, target_url={}, label={}",
+            tab_id,
+            target_url,
+            label
+        );
 
         let is_blank = target_url.is_empty() || target_url == "about:blank";
         if is_blank {
@@ -740,14 +770,21 @@ impl TabManager {
         let parsed_url = if let Ok(u) = Url::parse(target_url) {
             WebviewUrl::External(u)
         } else {
-            let search_url = format!("https://duckduckgo.com/?q={}", urlencoding::encode(target_url));
+            let search_url = format!(
+                "https://duckduckgo.com/?q={}",
+                urlencoding::encode(target_url)
+            );
             WebviewUrl::External(Url::parse(&search_url).map_err(|e| e.to_string())?)
         };
 
         let app_handle = window.app_handle();
 
         if let Some(existing_wv) = app_handle.get_webview(&label) {
-            log::debug!("[TAB_MANAGER] Found existing webview for {}. Navigating to {:?}", label, parsed_url);
+            log::debug!(
+                "[TAB_MANAGER] Found existing webview for {}. Navigating to {:?}",
+                label,
+                parsed_url
+            );
             if let WebviewUrl::External(u) = &parsed_url {
                 if let Err(e) = existing_wv.navigate(u.clone()) {
                     log::error!("[TAB_MANAGER] ERROR navigating webview: {:?}", e);
@@ -1177,7 +1214,10 @@ impl TabManager {
         let (win_w, top_bar_height, content_height) = self.get_target_geometry(window);
         let entries: Vec<(String, String)> = {
             let tabs_map = self.tabs.lock();
-            tabs_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            tabs_map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
         };
 
         let mut active_label: Option<String> = None;
@@ -1209,7 +1249,10 @@ impl TabManager {
             }
         }
 
-        log::debug!("[TAB_MANAGER] No webview found for tab_id: {}. Moving all offscreen.", tab_id);
+        log::debug!(
+            "[TAB_MANAGER] No webview found for tab_id: {}. Moving all offscreen.",
+            tab_id
+        );
         Err("NOT_FOUND".to_string())
     }
 
@@ -1226,14 +1269,21 @@ impl TabManager {
         }
         drop(active);
 
-        log::debug!("[TAB_MANAGER] Closing tab_id: {} -> label: {:?}", tab_id, label);
+        log::debug!(
+            "[TAB_MANAGER] Closing tab_id: {} -> label: {:?}",
+            tab_id,
+            label
+        );
 
         if let Some(lbl) = label {
             if let Some(wv) = app_handle.get_webview(&lbl) {
                 let _ = wv.set_position(tauri::LogicalPosition::new(-10000.0, -10000.0));
                 let _ = wv.hide();
                 if self.has_active_downloads(&lbl) {
-                    log::debug!("[TAB_MANAGER] Deferring close of {} until active download completes", lbl);
+                    log::debug!(
+                        "[TAB_MANAGER] Deferring close of {} until active download completes",
+                        lbl
+                    );
                     self.deferred_close_labels.lock().insert(lbl);
                 } else {
                     let _ = wv.eval("try{window.stop();}catch(_){}");
@@ -1249,7 +1299,12 @@ impl TabManager {
         Ok(())
     }
 
-    pub fn set_zoom(&self, window: &tauri::Window, tab_id: &str, zoom_factor: f64) -> Result<(), String> {
+    pub fn set_zoom(
+        &self,
+        window: &tauri::Window,
+        tab_id: &str,
+        zoom_factor: f64,
+    ) -> Result<(), String> {
         let app_handle = window.app_handle();
         let label = {
             let tabs_map = self.tabs.lock();
@@ -1397,7 +1452,9 @@ mod tests {
 
     #[test]
     fn resolves_percent_encoded_cyrillic_filename() {
-        let url = Url::parse("https://files.chabupelik.su/api/raw/test/%D0%9F%D0%A011.pdf?inline=true").unwrap();
+        let url =
+            Url::parse("https://files.chabupelik.su/api/raw/test/%D0%9F%D0%A011.pdf?inline=true")
+                .unwrap();
         let dest = Path::new("C:\\Users\\Admin\\Downloads\\%D0%9F%D0%A011.pdf");
         assert_eq!(resolve_download_filename(dest, &url), "ПР11.pdf");
     }
@@ -1426,6 +1483,11 @@ mod tests {
 
         let key = normalize_download_key("  c:\\users\\admin\\downloads\\report.pptx ");
         assert_eq!(key, "c:\\users\\admin\\downloads\\report.pptx");
-        assert!(mgr.active_downloads.lock().get("tab-wv-1").unwrap().contains(&key));
+        assert!(mgr
+            .active_downloads
+            .lock()
+            .get("tab-wv-1")
+            .unwrap()
+            .contains(&key));
     }
 }

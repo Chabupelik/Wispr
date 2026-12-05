@@ -6,7 +6,6 @@ use hmac::{Hmac, Mac};
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use sha2::Sha256;
-use zeroize::Zeroizing;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -18,6 +17,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use url::Url;
+use zeroize::Zeroizing;
 
 pub const WISP_TYPE_CONNECT: u8 = 0x01;
 pub const WISP_TYPE_DATA: u8 = 0x02;
@@ -60,9 +60,19 @@ impl WispConnectError {
 }
 
 enum CtrlFrame {
-    Continue { stream_id: u32, credits: u32 },
-    Connect { stream_id: u32, port: u16, host: String },
-    Close { stream_id: u32, reason: u8 },
+    Continue {
+        stream_id: u32,
+        credits: u32,
+    },
+    Connect {
+        stream_id: u32,
+        port: u16,
+        host: String,
+    },
+    Close {
+        stream_id: u32,
+        reason: u8,
+    },
 }
 
 struct TxStreamState {
@@ -157,19 +167,27 @@ fn pop_next_outgoing_frame(shared: &SharedState) -> Option<(u8, u32, Bytes)> {
 
     if let Some(ctrl) = inner.ctrl_queue.pop_front() {
         return match ctrl {
-            CtrlFrame::Continue { stream_id, credits } => {
-                Some((WISP_TYPE_CONTINUE, stream_id, Bytes::copy_from_slice(&credits.to_le_bytes())))
-            }
-            CtrlFrame::Connect { stream_id, port, host } => {
+            CtrlFrame::Continue { stream_id, credits } => Some((
+                WISP_TYPE_CONTINUE,
+                stream_id,
+                Bytes::copy_from_slice(&credits.to_le_bytes()),
+            )),
+            CtrlFrame::Connect {
+                stream_id,
+                port,
+                host,
+            } => {
                 let mut payload = Vec::with_capacity(3 + host.len());
                 payload.push(WISP_STREAM_TCP);
                 payload.extend_from_slice(&port.to_le_bytes());
                 payload.extend_from_slice(host.as_bytes());
                 Some((WISP_TYPE_CONNECT, stream_id, Bytes::from(payload)))
             }
-            CtrlFrame::Close { stream_id, reason } => {
-                Some((WISP_TYPE_CLOSE, stream_id, Bytes::copy_from_slice(&[reason])))
-            }
+            CtrlFrame::Close { stream_id, reason } => Some((
+                WISP_TYPE_CLOSE,
+                stream_id,
+                Bytes::copy_from_slice(&[reason]),
+            )),
         };
     }
 
@@ -197,7 +215,9 @@ fn pop_next_outgoing_frame(shared: &SharedState) -> Option<(u8, u32, Bytes)> {
                     inner.active_ring.push_back(stream_id);
                 } else if stream.tx_queue.is_empty() {
                     if let Some(reason) = stream.close_pending.take() {
-                        inner.ctrl_queue.push_back(CtrlFrame::Close { stream_id, reason });
+                        inner
+                            .ctrl_queue
+                            .push_back(CtrlFrame::Close { stream_id, reason });
                         remove_stream = true;
                     }
                 }
@@ -220,7 +240,11 @@ fn pop_next_outgoing_frame(shared: &SharedState) -> Option<(u8, u32, Bytes)> {
             return Some((WISP_TYPE_DATA, stream_id, chunk));
         }
         if let Some(reason) = emit_close {
-            return Some((WISP_TYPE_CLOSE, stream_id, Bytes::copy_from_slice(&[reason])));
+            return Some((
+                WISP_TYPE_CLOSE,
+                stream_id,
+                Bytes::copy_from_slice(&[reason]),
+            ));
         }
     }
 
@@ -240,7 +264,10 @@ async fn read_http_proxy_response(stream: &mut TcpStream) -> Result<(), String> 
             .await
             .map_err(|e| format!("Ошибка чтения ответа прокси: {}", e))?;
         if n == 0 {
-            return Err(format!("Прокси закрыл соединение до ответа (прочитано {} байт)", read_len));
+            return Err(format!(
+                "Прокси закрыл соединение до ответа (прочитано {} байт)",
+                read_len
+            ));
         }
         read_len += n;
         if buf[..read_len].windows(4).any(|w| w == b"\r\n\r\n") {
@@ -304,7 +331,11 @@ impl WispClient {
             })?;
             let proxy_port = proxy_url.port_or_known_default().unwrap_or(3128);
 
-            log::info!("[WISP] Подключаемся к прокси {}:{}...", proxy_host, proxy_port);
+            log::info!(
+                "[WISP] Подключаемся к прокси {}:{}...",
+                proxy_host,
+                proxy_port
+            );
             let mut stream = tokio::time::timeout(TCP_CONNECT_TIMEOUT, async {
                 match TcpStream::connect((proxy_host, proxy_port)).await {
                     Ok(s) => Ok(s),
@@ -315,15 +346,31 @@ impl WispClient {
                 }
             })
             .await
-            .map_err(|_| WispConnectError::Transient(format!("Таймаут подключения к прокси {}:{}", proxy_host, proxy_port)))?
+            .map_err(|_| {
+                WispConnectError::Transient(format!(
+                    "Таймаут подключения к прокси {}:{}",
+                    proxy_host, proxy_port
+                ))
+            })?
             .map_err(|e| {
-                log::error!("[WISP] TCP-соединение с прокси {}:{} failed: {}", proxy_host, proxy_port, e);
-                WispConnectError::Transient(format!("Не удалось подключиться к прокси {}:{}: {}", proxy_host, proxy_port, e))
+                log::error!(
+                    "[WISP] TCP-соединение с прокси {}:{} failed: {}",
+                    proxy_host,
+                    proxy_port,
+                    e
+                );
+                WispConnectError::Transient(format!(
+                    "Не удалось подключиться к прокси {}:{}: {}",
+                    proxy_host, proxy_port, e
+                ))
             })?;
 
             let _ = stream.set_nodelay(true);
 
-            let connect_req = format!("CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n", host, port, host, port);
+            let connect_req = format!(
+                "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
+                host, port, host, port
+            );
             tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
                 stream
                     .write_all(connect_req.as_bytes())
@@ -350,7 +397,10 @@ impl WispClient {
             })?
             .map_err(|e| {
                 log::error!("[WISP] Прямое TCP к {}:{} failed: {}", host, port, e);
-                WispConnectError::Transient(format!("Не удалось подключиться к WISP хосту напрямую {}:{}: {}", host, port, e))
+                WispConnectError::Transient(format!(
+                    "Не удалось подключиться к WISP хосту напрямую {}:{}: {}",
+                    host, port, e
+                ))
             })?;
 
             let _ = stream.set_nodelay(true);
@@ -381,11 +431,16 @@ impl WispClient {
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", tokio_tungstenite::tungstenite::handshake::client::generate_key())
+            .header(
+                "Sec-WebSocket-Key",
+                tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+            )
             .header("X-Wisp-Timestamp", &timestamp)
             .header("X-Wisp-Signature", &signature)
             .body(())
-            .map_err(|e| WispConnectError::Transient(format!("Ошибка формирования WebSocket запроса: {}", e)))?;
+            .map_err(|e| {
+                WispConnectError::Transient(format!("Ошибка формирования WebSocket запроса: {}", e))
+            })?;
 
         let mut builder = native_tls::TlsConnector::builder();
         builder.danger_accept_invalid_certs(true);
@@ -401,7 +456,11 @@ impl WispClient {
             .max_message_size(Some(16 * 1024 * 1024))
             .max_frame_size(Some(16 * 1024 * 1024));
 
-        log::info!("[WISP] Выполняем WebSocket handshake к {}:{}...", host, port);
+        log::info!(
+            "[WISP] Выполняем WebSocket handshake к {}:{}...",
+            host,
+            port
+        );
         let (ws_stream, ws_response) = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
             tokio_tungstenite::client_async_tls_with_config(
@@ -421,12 +480,18 @@ impl WispClient {
             if let tokio_tungstenite::tungstenite::Error::Http(resp) = &e {
                 let status = resp.status().as_u16();
                 if status == 401 || status == 403 {
-                    return WispConnectError::AuthRejected(format!("WISP отклонил авторизацию (HTTP {})", status));
+                    return WispConnectError::AuthRejected(format!(
+                        "WISP отклонил авторизацию (HTTP {})",
+                        status
+                    ));
                 }
             }
             WispConnectError::Transient(format!("Не удалось выполнить WebSocket handshake: {}", e))
         })?;
-        log::info!("[WISP] WebSocket handshake success, status: {}", ws_response.status());
+        log::info!(
+            "[WISP] WebSocket handshake success, status: {}",
+            ws_response.status()
+        );
 
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
@@ -471,7 +536,8 @@ impl WispClient {
                 let mut batch_count = 0;
                 let mut send_err = false;
                 while batch_count < MAX_BATCH_FRAMES {
-                    let Some((pkt_type, stream_id, payload)) = pop_next_outgoing_frame(&shared_tx) else {
+                    let Some((pkt_type, stream_id, payload)) = pop_next_outgoing_frame(&shared_tx)
+                    else {
                         break;
                     };
                     match encrypt_wisp_packet(&cipher_tx, &mut rng, pkt_type, stream_id, &payload) {
@@ -544,7 +610,10 @@ impl WispClient {
                         break;
                     }
                     Err(_) => {
-                        log::warn!("[WISP] WebSocket таймаут неактивности ({}с)", WS_PONG_TIMEOUT.as_secs());
+                        log::warn!(
+                            "[WISP] WebSocket таймаут неактивности ({}с)",
+                            WS_PONG_TIMEOUT.as_secs()
+                        );
                         break;
                     }
                 };
@@ -598,7 +667,10 @@ impl WispClient {
                                                     w.wake();
                                                 }
                                             }
-                                            inner.ctrl_queue.push_back(CtrlFrame::Close { stream_id, reason: 0x03 });
+                                            inner.ctrl_queue.push_back(CtrlFrame::Close {
+                                                stream_id,
+                                                reason: 0x03,
+                                            });
                                             drop(inner);
                                             shared_rx.tx_notify.notify_one();
                                         }
@@ -607,7 +679,9 @@ impl WispClient {
                             }
                             WISP_TYPE_CONTINUE => {
                                 if payload.len() >= 4 {
-                                    let credits = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                                    let credits = u32::from_le_bytes([
+                                        payload[0], payload[1], payload[2], payload[3],
+                                    ]);
                                     let mut need_notify = false;
                                     let mut waker_to_wake = None;
 
@@ -887,7 +961,9 @@ impl tokio::io::AsyncWrite for WispStream {
                 }
 
                 if stream.tx_queue.len() < TX_STREAM_QUEUE_CAP {
-                    stream.tx_queue.push_back(Bytes::copy_from_slice(&buf[..chunk_len]));
+                    stream
+                        .tx_queue
+                        .push_back(Bytes::copy_from_slice(&buf[..chunk_len]));
                     if !stream.in_active_ring && stream.send_credits > 0 {
                         stream.in_active_ring = true;
                         should_enqueue_ring = true;
@@ -982,7 +1058,9 @@ mod tests {
 
         let payload = b"hello-rust-wisp-packet";
         let msg = encrypt_wisp_packet(&cipher, &mut rng, WISP_TYPE_DATA, 99, payload).unwrap();
-        let Message::Binary(raw) = msg else { panic!("expected binary") };
+        let Message::Binary(raw) = msg else {
+            panic!("expected binary")
+        };
         assert_eq!(raw.len(), 12 + 5 + payload.len() + 16);
 
         let nonce = Nonce::from_slice(&raw[0..12]);
@@ -1054,7 +1132,8 @@ mod tests {
             // Send an empty chunk followed by RX_CONTINUE_THRESHOLD real chunks
             tx.try_send(Bytes::new()).unwrap();
             for i in 0..RX_CONTINUE_THRESHOLD {
-                tx.try_send(Bytes::from(vec![b'a' + (i as u8 % 26); 4])).unwrap();
+                tx.try_send(Bytes::from(vec![b'a' + (i as u8 % 26); 4]))
+                    .unwrap();
             }
         }
 
@@ -1069,7 +1148,10 @@ mod tests {
             match Pin::new(&mut stream).poll_read(&mut cx, &mut rbuf) {
                 Poll::Ready(Ok(())) => {
                     let filled = rbuf.filled().len();
-                    assert!(filled > 0, "poll_read must not return 0 bytes on empty chunk");
+                    assert!(
+                        filled > 0,
+                        "poll_read must not return 0 bytes on empty chunk"
+                    );
                     total_read += filled;
                 }
                 other => panic!("unexpected poll_read: {:?}", other),
@@ -1080,7 +1162,10 @@ mod tests {
         let cont = pop_next_outgoing_frame(&client.shared).unwrap();
         assert_eq!(cont.0, WISP_TYPE_CONTINUE);
         assert_eq!(cont.1, sid);
-        assert_eq!(u32::from_le_bytes([cont.2[0], cont.2[1], cont.2[2], cont.2[3]]), RX_CONTINUE_THRESHOLD);
+        assert_eq!(
+            u32::from_le_bytes([cont.2[0], cont.2[1], cont.2[2], cont.2[3]]),
+            RX_CONTINUE_THRESHOLD
+        );
 
         // Dropping stream must remove from rx_streams and enqueue CLOSE
         drop(stream);

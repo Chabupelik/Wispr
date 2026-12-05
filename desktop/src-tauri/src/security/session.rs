@@ -45,12 +45,8 @@ struct DerivedSpake2Keys {
 }
 
 enum PendingExchange {
-    AwaitingPointB {
-        spake2: Spake2<Ed25519Group>,
-    },
-    AwaitingConfirm {
-        keys: DerivedSpake2Keys,
-    },
+    AwaitingPointB { spake2: Spake2<Ed25519Group> },
+    AwaitingConfirm { keys: DerivedSpake2Keys },
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -95,7 +91,8 @@ impl SessionCryptoManager {
             let identity = id_part.trim().to_string();
             let secret = Zeroizing::new(secret_part.trim().to_string());
 
-            if identity.is_empty() || secret.is_empty() || identity.len() > 64 || secret.len() > 64 {
+            if identity.is_empty() || secret.is_empty() || identity.len() > 64 || secret.len() > 64
+            {
                 return Err("Некорректная длина одноразового кода".to_string());
             }
 
@@ -175,7 +172,10 @@ impl SessionCryptoManager {
         Ok(Spake2ProofResponse { proof: proof_b64 })
     }
 
-    pub fn activate_session(&self, encrypted_session_b64: &str) -> Result<serde_json::Value, String> {
+    pub fn activate_session(
+        &self,
+        encrypted_session_b64: &str,
+    ) -> Result<serde_json::Value, String> {
         let pending = self
             .pending
             .lock()
@@ -219,7 +219,12 @@ impl SessionCryptoManager {
         mac.update(access_token.as_bytes());
         let expected_server_proof = mac.finalize().into_bytes();
 
-        if expected_server_proof.as_slice().ct_eq(&server_proof).unwrap_u8() != 1 {
+        if expected_server_proof
+            .as_slice()
+            .ct_eq(&server_proof)
+            .unwrap_u8()
+            != 1
+        {
             return Err("Подтверждение ключа сервером не прошло проверку".to_string());
         }
 
@@ -244,13 +249,18 @@ impl SessionCryptoManager {
         Ok(parsed)
     }
 
-    pub fn encrypt_api_json(&self, json_text: &str) -> Option<Result<EncryptedPayloadResult, String>> {
+    pub fn encrypt_api_json(
+        &self,
+        json_text: &str,
+    ) -> Option<Result<EncryptedPayloadResult, String>> {
         let guard = self.active.lock();
         let active = guard.as_ref()?;
         Some(
-            aes_gcm_encrypt(&active.api_enc_key, json_text.as_bytes()).map(|buf| EncryptedPayloadResult {
-                session_uid: active.user_id.clone(),
-                data_b64: BASE64.encode(buf),
+            aes_gcm_encrypt(&active.api_enc_key, json_text.as_bytes()).map(|buf| {
+                EncryptedPayloadResult {
+                    session_uid: active.user_id.clone(),
+                    data_b64: BASE64.encode(buf),
+                }
             }),
         )
     }
@@ -339,7 +349,10 @@ mod tests {
         let srv_confirm_client = hkdf_expand_32(&srv_master, b"confirm-client").unwrap();
         let mut c_mac = <HmacSha256 as Mac>::new_from_slice(&*srv_confirm_client).unwrap();
         c_mac.update(b"ex-123:hw-abc");
-        assert_eq!(BASE64.encode(c_mac.finalize().into_bytes()), proof_res.proof);
+        assert_eq!(
+            BASE64.encode(c_mac.finalize().into_bytes()),
+            proof_res.proof
+        );
 
         let srv_confirm_server = hkdf_expand_32(&srv_master, b"confirm-server").unwrap();
         let srv_api_key = hkdf_expand_32(&srv_master, b"api-aes-gcm").unwrap();
@@ -358,7 +371,9 @@ mod tests {
         .to_string();
         let encrypted_session = aes_gcm_encrypt(&srv_api_key, payload_json.as_bytes()).unwrap();
 
-        let activated = mgr.activate_session(&BASE64.encode(&encrypted_session)).unwrap();
+        let activated = mgr
+            .activate_session(&BASE64.encode(&encrypted_session))
+            .unwrap();
         assert_eq!(activated["accessToken"], "jwt-tok-1");
         assert!(activated.get("server_proof").is_none());
 

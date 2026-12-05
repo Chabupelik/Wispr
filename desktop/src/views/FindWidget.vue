@@ -6,10 +6,5 @@
 </template>
 
 <script setup>
-import { onMounted } from 'vue';
-import { getCurrentWindow } from '@tauri-apps/api/window';
-
-onMounted(() => {
-  // Window visibility is now managed by auth.store.js
-});
+// Window visibility is managed by auth.store.js
 </script>

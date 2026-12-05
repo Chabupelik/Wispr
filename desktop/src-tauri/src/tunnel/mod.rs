@@ -57,7 +57,10 @@ impl TunnelManager {
         }
     }
 
-    pub async fn init_global_proxy_listener(&self, listener: tokio::net::TcpListener) -> Result<(), String> {
+    pub async fn init_global_proxy_listener(
+        &self,
+        listener: tokio::net::TcpListener,
+    ) -> Result<(), String> {
         let server = LoopbackProxyServer::from_listener(listener)?;
         let mut guard = self.proxy_server.lock();
         if let Some(old) = guard.take() {
@@ -215,7 +218,8 @@ impl TunnelManager {
                     };
                     let url = format_wisp_url(&creds.wisp_base_url, &creds.jwt_token);
 
-                    match WispClient::connect(&url, &creds.wisp_enc_key, &creds.wisp_mac_key).await {
+                    match WispClient::connect(&url, &creds.wisp_enc_key, &creds.wisp_mac_key).await
+                    {
                         Ok(client) => break client,
                         Err(e) if e.is_auth_rejected() => {
                             log::error!("[TUNNEL] Авторизация WISP отклонена: {}", e);

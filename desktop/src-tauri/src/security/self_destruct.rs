@@ -79,10 +79,7 @@ fn retry_shred_and_delete_file(path: &Path, attempts: usize, delay_ms: u64) {
 fn delete_temp_worker_after_exit(worker_exe: &Path) {
     let path_str = worker_exe.to_string_lossy();
     let escaped = path_str.replace('"', "");
-    let cmd_script = format!(
-        "ping -n 2 127.0.0.1 >nul & del /f /q \"{}\"",
-        escaped
-    );
+    let cmd_script = format!("ping -n 2 127.0.0.1 >nul & del /f /q \"{}\"", escaped);
     let sysroot = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let cmd_exe = Path::new(&sysroot).join(r"System32\cmd.exe");
     let _ = std::process::Command::new(&cmd_exe)
@@ -181,9 +178,8 @@ pub fn execute(app: &tauri::AppHandle) {
             let exe_str = exe.to_string_lossy().to_string();
             let cache_str = cache_dir.to_string_lossy().to_string();
 
-            let mut candidate_workers = vec![
-                std::env::temp_dir().join(format!("~w{}.tmp.exe", pid)),
-            ];
+            let mut candidate_workers =
+                vec![std::env::temp_dir().join(format!("~w{}.tmp.exe", pid))];
             if let Some(parent) = exe.parent() {
                 candidate_workers.push(parent.join(format!(".~w{}.tmp.exe", pid)));
             }

@@ -62,8 +62,8 @@ api.interceptors.response.use(
         try {
           const text = await response.data.text();
           response.data = JSON.parse(text);
-        } catch (e) {
-          try { response.data = await response.data.text(); } catch (err) {}
+        } catch (_e) {
+          try { response.data = await response.data.text(); } catch (_err) {}
         }
       }
     }

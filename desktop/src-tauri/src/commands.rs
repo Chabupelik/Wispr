@@ -103,14 +103,20 @@ where
     let app_clone = app.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
-        let win = app_clone.get_window("main")
-            .or_else(|| app_clone.webview_windows().into_values().next().map(|w| w.as_ref().window().clone()));
+        let win = app_clone.get_window("main").or_else(|| {
+            app_clone
+                .webview_windows()
+                .into_values()
+                .next()
+                .map(|w| w.as_ref().window().clone())
+        });
         let res = match win {
             Some(w) => action(&tm, &w),
             None => Err("Main window not found".to_string()),
         };
         let _ = tx.send(res);
-    }).map_err(|e| e.to_string())?;
+    })
+    .map_err(|e| e.to_string())?;
 
     rx.await.map_err(|e| e.to_string())?
 }
@@ -122,7 +128,10 @@ pub async fn native_navigate_tab(
     url: String,
     tab_manager: State<'_, TabManager>,
 ) -> Result<(), String> {
-    run_tab_action(app, tab_manager, move |tm, win| tm.create_or_navigate_tab(win, &tab_id, &url)).await
+    run_tab_action(app, tab_manager, move |tm, win| {
+        tm.create_or_navigate_tab(win, &tab_id, &url)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -131,7 +140,10 @@ pub async fn native_switch_tab(
     tab_id: String,
     tab_manager: State<'_, TabManager>,
 ) -> Result<(), String> {
-    run_tab_action(app, tab_manager, move |tm, win| tm.switch_to_tab(win, &tab_id)).await
+    run_tab_action(app, tab_manager, move |tm, win| {
+        tm.switch_to_tab(win, &tab_id)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -185,7 +197,10 @@ pub fn native_update_top_bar_height(
     height: f64,
     tab_manager: State<'_, TabManager>,
 ) {
-    if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+    if let Some(win) = app
+        .get_window("main")
+        .or_else(|| app.windows().into_values().next())
+    {
         tab_manager.update_top_bar_height(&win, height);
     }
 }
@@ -285,12 +300,27 @@ pub fn native_favicon_changed(app: tauri::AppHandle, tab_id: String, favicon: St
         favicon: String,
     }
     use tauri::Emitter;
-    let _ = app.emit("webview-favicon-changed", FaviconPayload { tab_id, favicon });
+    let _ = app.emit(
+        "webview-favicon-changed",
+        FaviconPayload { tab_id, favicon },
+    );
 }
 
 #[tauri::command]
-pub fn native_context_menu(_app: tauri::AppHandle, window: String, href: String, src: String, selection: String) {
-    log::debug!("Context menu: window={}, href={}, src={}, selection={}", window, href, src, selection);
+pub fn native_context_menu(
+    _app: tauri::AppHandle,
+    window: String,
+    href: String,
+    src: String,
+    selection: String,
+) {
+    log::debug!(
+        "Context menu: window={}, href={}, src={}, selection={}",
+        window,
+        href,
+        src,
+        selection
+    );
 }
 
 #[tauri::command]
@@ -312,7 +342,10 @@ pub fn native_set_zoom(
     zoom_factor: f64,
     tab_manager: State<'_, TabManager>,
 ) -> Result<(), String> {
-    if let Some(win) = app.get_window("main").or_else(|| app.windows().into_values().next()) {
+    if let Some(win) = app
+        .get_window("main")
+        .or_else(|| app.windows().into_values().next())
+    {
         tab_manager.set_zoom(&win, &tab_id, zoom_factor)?;
     }
     Ok(())

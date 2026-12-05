@@ -5,7 +5,12 @@ use sysinfo::System;
 fn get_platform_machine_id() -> Option<String> {
     use std::os::windows::process::CommandExt;
     let output = std::process::Command::new("reg")
-        .args(["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"])
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Cryptography",
+            "/v",
+            "MachineGuid",
+        ])
         .creation_flags(0x08000000)
         .output()
         .ok()?;
