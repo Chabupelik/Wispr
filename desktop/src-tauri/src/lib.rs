@@ -59,6 +59,7 @@ pub fn run() {
         let _ = listener.set_nonblocking(true);
         let tm_clone = tunnel_manager.clone();
         tauri::async_runtime::spawn(async move {
+            tokio::spawn(crate::tunnel::upstream::warm_proxy_probe());
             match tokio::net::TcpListener::from_std(listener) {
                 Ok(tokio_listener) => {
                     if let Err(e) = tm_clone.init_global_proxy_listener(tokio_listener).await {

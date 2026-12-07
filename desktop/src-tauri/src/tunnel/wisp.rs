@@ -11,8 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::task::Waker;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
@@ -32,7 +30,6 @@ const TX_STREAM_QUEUE_CAP: usize = 32;
 const MAX_WISP_DATA_CHUNK: usize = 16384;
 const DEFAULT_SEND_CREDITS: u32 = 128;
 const MAX_BATCH_FRAMES: usize = 32;
-const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 const WS_PONG_TIMEOUT: Duration = Duration::from_secs(35);
@@ -251,39 +248,6 @@ fn pop_next_outgoing_frame(shared: &SharedState) -> Option<(u8, u32, Bytes)> {
     None
 }
 
-async fn read_http_proxy_response(stream: &mut TcpStream) -> Result<(), String> {
-    let mut buf = [0u8; 8192];
-    let mut read_len = 0;
-
-    loop {
-        if read_len >= buf.len() {
-            return Err("Ответ прокси превышает 8KB".to_string());
-        }
-        let n = stream
-            .read(&mut buf[read_len..])
-            .await
-            .map_err(|e| format!("Ошибка чтения ответа прокси: {}", e))?;
-        if n == 0 {
-            return Err(format!(
-                "Прокси закрыл соединение до ответа (прочитано {} байт)",
-                read_len
-            ));
-        }
-        read_len += n;
-        if buf[..read_len].windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-    }
-
-    let response = String::from_utf8_lossy(&buf[..read_len]);
-    let status_line = response.lines().next().unwrap_or("");
-    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
-        return Err(format!("Прокси вернул ошибку: {}", status_line));
-    }
-
-    Ok(())
-}
-
 impl WispClient {
     pub fn is_alive(&self) -> bool {
         self.shared.alive.load(Ordering::SeqCst)
@@ -318,96 +282,20 @@ impl WispClient {
         let port = parsed_url.port_or_known_default().unwrap_or(443);
         log::info!("[WISP] Целевой хост: {}:{}", host, port);
 
-        let upstream_proxy = option_env!("VITE_UPSTREAM_PROXY").unwrap_or("").to_string();
-
-        let tcp_stream = if !upstream_proxy.is_empty() {
-            let proxy_url = Url::parse(&upstream_proxy).map_err(|e| {
-                log::error!("[WISP] Некорректный VITE_UPSTREAM_PROXY: {}", e);
-                WispConnectError::Transient(format!("Некорректный VITE_UPSTREAM_PROXY: {}", e))
-            })?;
-            let proxy_host = proxy_url.host_str().ok_or_else(|| {
-                log::error!("[WISP] Отсутствует хост в прокси URL");
-                WispConnectError::Transient("Отсутствует хост в прокси".to_string())
-            })?;
-            let proxy_port = proxy_url.port_or_known_default().unwrap_or(3128);
-
-            log::info!(
-                "[WISP] Подключаемся к прокси {}:{}...",
-                proxy_host,
-                proxy_port
-            );
-            let mut stream = tokio::time::timeout(TCP_CONNECT_TIMEOUT, async {
-                match TcpStream::connect((proxy_host, proxy_port)).await {
-                    Ok(s) => Ok(s),
-                    Err(_) if proxy_host == "localhost" => {
-                        TcpStream::connect(("127.0.0.1", proxy_port)).await
-                    }
-                    Err(e) => Err(e),
-                }
-            })
+        let tcp_stream = crate::tunnel::upstream::connect_target_with_optional_proxy(&host, port)
             .await
-            .map_err(|_| {
-                WispConnectError::Transient(format!(
-                    "Таймаут подключения к прокси {}:{}",
-                    proxy_host, proxy_port
-                ))
-            })?
             .map_err(|e| {
-                log::error!(
-                    "[WISP] TCP-соединение с прокси {}:{} failed: {}",
-                    proxy_host,
-                    proxy_port,
-                    e
-                );
-                WispConnectError::Transient(format!(
-                    "Не удалось подключиться к прокси {}:{}: {}",
-                    proxy_host, proxy_port, e
-                ))
-            })?;
-
-            let _ = stream.set_nodelay(true);
-
-            let connect_req = format!(
-                "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
-                host, port, host, port
-            );
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-                stream
-                    .write_all(connect_req.as_bytes())
-                    .await
-                    .map_err(|e| format!("Ошибка отправки CONNECT: {}", e))?;
-                read_http_proxy_response(&mut stream).await
-            })
-            .await
-            .map_err(|_| WispConnectError::Transient("Таймаут CONNECT ответа прокси".to_string()))?
-            .map_err(|e| {
-                log::error!("[WISP] Ошибка прокси CONNECT: {}", e);
+                log::error!("[WISP] Ошибка подключения к {}:{} — {}", host, port, e);
                 WispConnectError::Transient(e)
             })?;
 
-            stream
-        } else {
-            let stream = tokio::time::timeout(
-                TCP_CONNECT_TIMEOUT,
-                TcpStream::connect((host.as_str(), port)),
-            )
-            .await
-            .map_err(|_| {
-                WispConnectError::Transient(format!("Таймаут прямого TCP к {}:{}", host, port))
-            })?
-            .map_err(|e| {
-                log::error!("[WISP] Прямое TCP к {}:{} failed: {}", host, port, e);
-                WispConnectError::Transient(format!(
-                    "Не удалось подключиться к WISP хосту напрямую {}:{}: {}",
-                    host, port, e
-                ))
-            })?;
-
-            let _ = stream.set_nodelay(true);
-            stream
-        };
-
-        let token = parsed_url.path().trim_start_matches("/v1/live/");
+        let raw_token = parsed_url
+            .path()
+            .strip_prefix("/v1/live/")
+            .unwrap_or_else(|| parsed_url.path().trim_start_matches("/v1/live/"));
+        let token = urlencoding::decode(raw_token)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| raw_token.to_string());
         let timestamp = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(d) => d.as_secs().to_string(),
             Err(_) => "0".to_string(),

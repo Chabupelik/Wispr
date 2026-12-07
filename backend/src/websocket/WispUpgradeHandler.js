@@ -41,11 +41,16 @@ export class WispUpgradeHandler {
 
 	_reject(socket, statusLine = "HTTP/1.1 403 Forbidden") {
 		try {
-			socket.write(`${statusLine}\r\n\r\n`);
-		} catch (_) {}
-		try {
-			socket.destroy();
-		} catch (_) {}
+			socket.end(`${statusLine}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`, () => {
+				try {
+					socket.destroy();
+				} catch (_) {}
+			});
+		} catch (_) {
+			try {
+				socket.destroy();
+			} catch (_) {}
+		}
 	}
 
 	async handleUpgrade(req, socket, head) {

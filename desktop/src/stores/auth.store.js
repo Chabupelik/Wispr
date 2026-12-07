@@ -32,6 +32,7 @@ export const useAuthStore = defineStore('auth', () => {
     
     // 'idle' | 'authenticating' | 'connecting' | 'morphing' | 'done'
     const transitionPhase = ref('idle');
+    const authError = ref('');
     const isDeviceFoundToastVisible = ref(false);
     const decoyInstanceKey = ref(0);
     let sseAbortController = null;
@@ -211,9 +212,32 @@ export const useAuthStore = defineStore('auth', () => {
 
 
 
+    const formatAuthError = (error) => {
+        if (typeof error === 'string' && error.trim()) {
+            return error.trim();
+        }
+        const serverMsg = error?.response?.data?.message || error?.response?.data?.error;
+        if (typeof serverMsg === 'string' && serverMsg.trim()) {
+            return serverMsg.trim();
+        }
+        if (error?.response?.status) {
+            return `Сервер вернул ошибку HTTP ${error.response.status}`;
+        }
+        if (error?.code === 'ECONNABORTED' || String(error?.message || '').toLowerCase().includes('timeout')) {
+            return 'Таймаут подключения к серверу авторизации';
+        }
+        if (error?.message) {
+            return String(error.message);
+        }
+        return 'Не удалось установить защищённое соединение';
+    };
+
     // Вход через zero-knowledge SPAKE2 обмен по коду из Telegram (id-секрет)
-    const loginWithOtp = async (code) => {
+    const loginWithOtp = async (rawCode) => {
         const currentGen = ++authGeneration;
+        const code = String(rawCode || '').trim().replace(/^372:\/\//i, '').replace(/\/+$/, '').trim();
+        authError.value = '';
+        delete axios.defaults.headers.common['Authorization'];
         try {
             clearMorphTimer();
             transitionPhase.value = 'authenticating';
@@ -226,14 +250,19 @@ export const useAuthStore = defineStore('auth', () => {
                 return false;
             }
 
-            const exchangeRes = await axios.post(`${getDynamicApiBase()}/api/auth/exchange`, {
-                identity,
-                point,
-                device_id: deviceId.value,
-            });
+            const exchangeRes = await axios.post(
+                `${getDynamicApiBase()}/api/auth/exchange`,
+                {
+                    identity,
+                    point,
+                    device_id: deviceId.value,
+                },
+                { timeout: 12000 }
+            );
             const exchangeData = exchangeRes.data;
             if (currentGen !== authGeneration || exchangeData?.status !== 'ok') {
                 await invoke('crypto_clear_session').catch(() => {});
+                authError.value = exchangeData?.message || exchangeData?.error || 'Сервер отклонил инициализацию обмена';
                 return false;
             }
 
@@ -247,14 +276,19 @@ export const useAuthStore = defineStore('auth', () => {
                 return false;
             }
 
-            const confirmRes = await axios.post(`${getDynamicApiBase()}/api/auth/exchange/confirm`, {
-                exchange_id: exchangeData.exchange_id,
-                proof,
-                device_id: deviceId.value,
-            });
+            const confirmRes = await axios.post(
+                `${getDynamicApiBase()}/api/auth/exchange/confirm`,
+                {
+                    exchange_id: exchangeData.exchange_id,
+                    proof,
+                    device_id: deviceId.value,
+                },
+                { timeout: 12000 }
+            );
             const confirmData = confirmRes.data;
             if (currentGen !== authGeneration || confirmData?.status !== 'ok' || !confirmData?.encrypted_session) {
                 await invoke('crypto_clear_session').catch(() => {});
+                authError.value = confirmData?.message || confirmData?.error || 'Сервер не подтвердил сессию';
                 return false;
             }
 
@@ -278,23 +312,43 @@ export const useAuthStore = defineStore('auth', () => {
             transitionPhase.value = 'connecting';
 
             // Request domain assignment from backend
+            const baseUrl = new URL(API_BASE);
+            const fallbackDomain = `stream.${baseUrl.hostname}`;
             let assignedDomain;
             try {
-                const assignResp = await axios.post(`${getDynamicApiBase()}/api/tunnel/assign`, {}, {
-                    headers: { Authorization: `Bearer ${token}` },
-                });
-                assignedDomain = assignResp.data.domain;
+                const assignResp = await axios.post(
+                    `${getDynamicApiBase()}/api/tunnel/assign`,
+                    {},
+                    {
+                        headers: { Authorization: `Bearer ${token}` },
+                        timeout: 8000,
+                    }
+                );
+                assignedDomain = assignResp.data?.domain || fallbackDomain;
             } catch (e) {
                 console.error('Ошибка получения поддомена:', e);
-                // Fallback to stream domain instead of main domain
-                const url = new URL(API_BASE);
-                assignedDomain = `stream.${url.hostname}`;
+                assignedDomain = fallbackDomain;
             }
 
             if (currentGen !== authGeneration) return false;
 
-            const wispUrl = `wss://${assignedDomain}/v1/live/`;
-            await startProxyTunnel(token, wispUrl);
+            const tryTunnel = async (domain) => {
+                const wispUrl = `wss://${domain}/v1/live/`;
+                await startProxyTunnel(token, wispUrl);
+            };
+
+            try {
+                await tryTunnel(assignedDomain);
+            } catch (tunnelErr) {
+                const msg = String(tunnelErr || '');
+                const isAuthRejected = msg.includes('отклонил авторизацию') || msg.includes('HTTP 401') || msg.includes('HTTP 403');
+                if (!isAuthRejected && assignedDomain !== fallbackDomain) {
+                    console.warn(`[TUNNEL] Повтор подключения к fallback-домену ${fallbackDomain} после ошибки:`, msg);
+                    await tryTunnel(fallbackDomain);
+                } else {
+                    throw tunnelErr;
+                }
+            }
 
             if (currentGen !== authGeneration) {
                 await invoke('stop_tunnel').catch(() => {});
@@ -328,10 +382,15 @@ export const useAuthStore = defineStore('auth', () => {
             return true;
         } catch (error) {
             console.error('Ошибка входа через SPAKE2:', error);
+            delete axios.defaults.headers.common['Authorization'];
             await invoke('crypto_clear_session').catch(() => {});
             if (currentGen === authGeneration) {
+                authError.value = formatAuthError(error);
                 clearMorphTimer();
                 transitionPhase.value = 'idle';
+                accessToken.value = '';
+                refreshToken.value = '';
+                user.value = null;
             }
             return false;
         }
@@ -394,6 +453,7 @@ export const useAuthStore = defineStore('auth', () => {
             refreshToken.value = '';
             isProxyReady.value = false;
             proxyInfo.value = null;
+            authError.value = '';
             transitionPhase.value = 'idle';
             decoyInstanceKey.value += 1;
             isLoggingOut = false;
@@ -421,6 +481,7 @@ export const useAuthStore = defineStore('auth', () => {
         proxyInfo,
         isProxyReady,
         transitionPhase,
+        authError,
         isDeviceFoundToastVisible,
         decoyInstanceKey,
         loginWithOtp,

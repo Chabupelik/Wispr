@@ -8,7 +8,6 @@ use tokio::sync::watch;
 
 const COPY_BUF_SIZE: usize = 128 * 1024;
 const MAX_HTTP_HEADER_SIZE: usize = 16 * 1024;
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProxyMode {
@@ -418,76 +417,9 @@ fn parse_http_target(target: &str, request_str: &str) -> (String, u16) {
 }
 
 async fn connect_upstream(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    let upstream_proxy = option_env!("VITE_UPSTREAM_PROXY").unwrap_or("").to_string();
-    if !upstream_proxy.is_empty() {
-        if let Ok(proxy_url) = url::Url::parse(&upstream_proxy) {
-            if let Some(proxy_host) = proxy_url.host_str() {
-                let proxy_port = proxy_url.port_or_known_default().unwrap_or(3128);
-                let mut stream = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, async {
-                    match TcpStream::connect((proxy_host, proxy_port)).await {
-                        Ok(s) => Ok(s),
-                        Err(_) if proxy_host == "localhost" => {
-                            TcpStream::connect(("127.0.0.1", proxy_port)).await
-                        }
-                        Err(e) => Err(e),
-                    }
-                })
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "Proxy connect timeout")
-                })??;
-
-                let _ = stream.set_nodelay(true);
-
-                let connect_req = format!(
-                    "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
-                    host, port, host, port
-                );
-                stream.write_all(connect_req.as_bytes()).await?;
-
-                let mut buf = [0u8; 8192];
-                let mut read_len = 0;
-                loop {
-                    if read_len >= buf.len() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "Proxy response too large",
-                        ));
-                    }
-                    let n = stream.read(&mut buf[read_len..]).await?;
-                    if n == 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::ConnectionAborted,
-                            "Proxy closed connection",
-                        ));
-                    }
-                    read_len += n;
-                    if buf[..read_len].windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let response = String::from_utf8_lossy(&buf[..read_len]);
-                let status_line = response.lines().next().unwrap_or("");
-                if !status_line.starts_with("HTTP/1.1 200")
-                    && !status_line.starts_with("HTTP/1.0 200")
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionRefused,
-                        format!("Proxy returned error: {}", status_line),
-                    ));
-                }
-                return Ok(stream);
-            }
-        }
-    }
-
-    let stream = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+    crate::tunnel::upstream::connect_target_with_optional_proxy(host, port)
         .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "Upstream connect timeout")
-        })??;
-    let _ = stream.set_nodelay(true);
-    Ok(stream)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e))
 }
 
 #[cfg(test)]

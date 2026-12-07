@@ -74,10 +74,17 @@ pub async fn start_tunnel(
     let (wisp_enc_key, wisp_mac_key) = crypto_mgr
         .get_wisp_keys()
         .ok_or_else(|| "Отсутствуют сессионные ключи SPAKE2 для туннеля".to_string())?;
+    let info = manager
+        .start_with_keys(
+            Some(app.clone()),
+            &wisp_url,
+            &token,
+            *wisp_enc_key,
+            *wisp_mac_key,
+        )
+        .await?;
     crate::security::wipe::clear_browsing_artifacts(&app);
-    manager
-        .start_with_keys(Some(app), &wisp_url, &token, *wisp_enc_key, *wisp_mac_key)
-        .await
+    Ok(info)
 }
 
 #[tauri::command]

@@ -231,9 +231,13 @@ impl SessionCryptoManager {
         let user_id = parsed
             .get("user")
             .and_then(|u| u.get("id"))
-            .and_then(|id| id.as_str())
-            .ok_or_else(|| "Отсутствует идентификатор пользователя".to_string())?
-            .to_string();
+            .and_then(|id| {
+                id.as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| id.as_i64().map(|n| n.to_string()))
+                    .or_else(|| id.as_u64().map(|n| n.to_string()))
+            })
+            .ok_or_else(|| "Отсутствует идентификатор пользователя".to_string())?;
 
         if let Some(obj) = parsed.as_object_mut() {
             obj.remove("server_proof");

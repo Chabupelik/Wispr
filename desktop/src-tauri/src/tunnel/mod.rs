@@ -1,4 +1,5 @@
 pub mod loopback;
+pub mod upstream;
 pub mod wisp;
 
 use loopback::{LoopbackProxyServer, ProxyMode};

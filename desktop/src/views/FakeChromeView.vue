@@ -183,6 +183,18 @@
           :style="{ width: `${pageLoadPercent}%`, opacity: pageLoadPercent >= 100 ? 0 : 1 }"
         ></div>
       </div>
+
+      <div
+        v-if="authStore.authError"
+        class="bg-[#2b2023] border-b border-[#ef4444]/40 px-3.5 py-1.5 text-[12px] text-red-200 flex items-center justify-between select-text"
+      >
+        <span class="truncate pr-3">Не удалось установить соединение: {{ authStore.authError }}</span>
+        <button
+          type="button"
+          @click="authStore.authError = ''"
+          class="text-red-300 hover:text-white px-1.5 py-0.5 rounded hover:bg-red-500/20 shrink-0"
+        >✕</button>
+      </div>
     </div>
     
     <!-- Area for the stealth Webview -->
@@ -516,7 +528,7 @@ const navigate = async () => {
   let url = inputUrl.value.trim();
   
   if (url.startsWith('372://')) {
-    const code = url.replace('372://', '');
+    const code = url.replace(/^372:\/\//i, '').replace(/\/+$/, '').trim();
     const currentTab = tabs.value.find(t => t.id === activeTabId.value);
     if (currentTab) {
       currentTab.isLoading = true;
@@ -619,7 +631,7 @@ onMounted(async () => {
   };
 
   unlistenListeners.push(await listen('webview-loading', (event) => {
-    if (authStore.isProxyReady) return;
+    if (authStore.isProxyReady || authStore.transitionPhase !== 'idle') return;
     const { tabId, url } = event.payload || {};
     const tab = tabs.value.find(t => t.id === tabId);
     if (tab) {
@@ -631,13 +643,13 @@ onMounted(async () => {
   }));
 
   unlistenListeners.push(await listen('webview-url-changed', (event) => {
-    if (authStore.isProxyReady) return;
+    if (authStore.isProxyReady || authStore.transitionPhase !== 'idle') return;
     const p = event.payload || {};
     applyFakeTabUrl(p.tabId || p.tab_id, p.url);
   }));
 
   unlistenListeners.push(await listen('webview-navigation-completed', (event) => {
-    if (authStore.isProxyReady) return;
+    if (authStore.isProxyReady || authStore.transitionPhase !== 'idle') return;
     const p = event.payload || {};
     const tId = p.tabId || p.tab_id;
     const tab = tabs.value.find(t => t.id === tId);
@@ -651,7 +663,7 @@ onMounted(async () => {
   }));
 
   unlistenListeners.push(await listen('webview-loaded', (event) => {
-    if (authStore.isProxyReady) return;
+    if (authStore.isProxyReady || authStore.transitionPhase !== 'idle') return;
     const p = event.payload || {};
     const tId = p.tabId || p.tab_id;
     const tab = tabs.value.find(t => t.id === tId);
@@ -664,7 +676,7 @@ onMounted(async () => {
   }));
 
   unlistenListeners.push(await listen('webview-title-changed', (event) => {
-    if (authStore.isProxyReady) return;
+    if (authStore.isProxyReady || authStore.transitionPhase !== 'idle') return;
     const { tabId, tab_id, title } = event.payload || {};
     const tId = tabId || tab_id;
     const tab = tabs.value.find(t => t.id === tId);
