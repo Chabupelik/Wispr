@@ -2,6 +2,11 @@ import { createServer } from "node:http";
 import Fastify from "fastify";
 import { registerCorsPlugin } from "./api/plugins/cors.plugin.js";
 import { registerEncryptionPlugin } from "./api/plugins/encryption.plugin.js";
+import {
+	isProbeAuthorized,
+	isProbePath,
+	registerHealthRoutes,
+} from "./api/health.routes.js";
 import { registerApiV1 } from "./api/v1/index.js";
 import { getSettings } from "./core/config.js";
 import { createContainer } from "./core/container.js";
@@ -27,6 +32,17 @@ function createHttpServerFactory({ container }) {
 			})
 			.on("request", (req, res) => {
 				const url = req.url || "";
+				if (isProbePath(url)) {
+					if (!isProbeAuthorized(req, container.security)) {
+						try {
+							req.socket.destroy();
+						} catch (_) {}
+						return;
+					}
+					handler(req, res);
+					return;
+				}
+
 				const isApiOrStatic =
 					url.startsWith("/api/") ||
 					url.startsWith("/v1/bundle/") ||
@@ -70,6 +86,7 @@ export function createApp({
 	container,
 	logger = true,
 	useCustomServerFactory = true,
+	isShuttingDown = () => false,
 } = {}) {
 	const fastifyOptions = { logger };
 	if (useCustomServerFactory) {
@@ -79,7 +96,7 @@ export function createApp({
 	const app = Fastify(fastifyOptions);
 
 	app.addHook("onRequest", async (req) => {
-		if (logger) {
+		if (logger && !isProbePath(req.url)) {
 			console.log(`[HTTP REQ] ${req.method} ${req.url}`);
 		}
 	});
@@ -118,6 +135,11 @@ export function createApp({
 		try {
 			req.raw.destroy();
 		} catch (_) {}
+	});
+
+	registerHealthRoutes(app, {
+		container,
+		isShuttingDown,
 	});
 
 	app.register(registerApiV1, {
@@ -164,9 +186,16 @@ export async function startServer() {
 	await container.firewallService.load();
 	container.startBackgroundTasks();
 
-	const app = createApp({ container, logger: true, useCustomServerFactory: true });
+	let shuttingDown = false;
+	const app = createApp({
+		container,
+		logger: true,
+		useCustomServerFactory: true,
+		isShuttingDown: () => shuttingDown,
+	});
 
 	const shutdown = async () => {
+		shuttingDown = true;
 		console.log("[BACKEND] Получен сигнал завершения. Закрываем соединения...");
 		await container.shutdown();
 		await app.close().catch(() => {});

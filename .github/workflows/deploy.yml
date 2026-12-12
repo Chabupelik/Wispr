@@ -123,6 +123,29 @@ jobs:
             git sparse-checkout reapply
 
             docker compose up -d --build
+
+            echo "Waiting for backend readiness (/ready)..."
+            READY=0
+            for i in $(seq 1 30); do
+              BACKEND_HEALTH=$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' wispr_backend 2>/dev/null || echo "missing")
+              BOT_RUNNING=$(docker inspect --format='{{.State.Running}}' wispr_bot 2>/dev/null || echo "false")
+              if [ "$BACKEND_HEALTH" = "healthy" ] && [ "$BOT_RUNNING" = "true" ]; then
+                READY=1
+                break
+              fi
+              if [ "$BACKEND_HEALTH" = "unhealthy" ]; then
+                break
+              fi
+              sleep 2
+            done
+
+            if [ "$READY" -ne 1 ]; then
+              docker compose ps
+              docker compose logs --tail=60 backend bot
+              exit 1
+            fi
+
+            docker compose exec -T backend node -e "const h=require('node:http');const r=h.get('http://127.0.0.1:8080/ready',res=>{res.resume();process.exit(res.statusCode===200?0:1)});r.on('error',()=>process.exit(1))"
             docker image prune -f
 
   notify:

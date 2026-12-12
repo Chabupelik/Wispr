@@ -23,6 +23,11 @@ services:
     image: redis:7-alpine
     container_name: wispr_redis
     restart: always
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     networks:
       - wispr_net
 
@@ -41,7 +46,13 @@ services:
       db:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "const h=require('node:http');const r=h.get('http://127.0.0.1:8080/ready',res=>{res.resume();process.exit(res.statusCode===200?0:1)});r.on('error',()=>process.exit(1));r.setTimeout(3000,()=>{r.destroy();process.exit(1)})"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
     restart: unless-stopped
     networks:
       wispr_net:
@@ -59,7 +70,8 @@ services:
     environment:
       API_URL: http://backend:8080
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     restart: always
     networks:
       - wispr_net

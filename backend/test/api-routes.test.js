@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { loadSettings } from "../src/core/config.js";
 import { createContainer } from "../src/core/container.js";
@@ -74,6 +75,9 @@ function createFakeRedis() {
 			const next = cur + delta;
 			store.set(key, String(next));
 			return next;
+		},
+		async ping() {
+			return "PONG";
 		},
 	};
 }
@@ -479,6 +483,107 @@ test("device events, admin traffic, hwid_name, and user CRUD endpoints enforce a
 		});
 		assert.equal(logoutRes.statusCode, 200);
 		assert.equal(await container.redis.get(`session:${user.id}`), null);
+	} finally {
+		await app.close();
+	}
+});
+
+test("health and readiness probes verify dependencies, shutdown state, and restrict external access", async () => {
+	const settings = createTestSettings();
+	let dbUp = true;
+	let redisUp = true;
+	let shuttingDown = false;
+
+	const db = {
+		async query(sql) {
+			if (sql.trim() === "SELECT 1" && !dbUp) {
+				throw new Error("pg down");
+			}
+			return { rows: [] };
+		},
+	};
+	const redis = {
+		async ping() {
+			if (!redisUp) throw new Error("redis down");
+			return "PONG";
+		},
+	};
+
+	const container = createContainer({ db, redis, settings });
+	const app = createApp({
+		container,
+		logger: false,
+		useCustomServerFactory: true,
+		isShuttingDown: () => shuttingDown,
+	});
+
+	try {
+		const address = await app.listen({ port: 0, host: "127.0.0.1" });
+		const baseUrl = typeof address === "string" ? address : `http://127.0.0.1:${address.port}`;
+
+		// 1. Direct loopback works on root /health and /ready even when IP whitelist is empty
+		for (const path of ["/health", "/ready"]) {
+			const res = await fetch(`${baseUrl}${path}`);
+			assert.equal(res.status, 200, `expected 200 for ${path}`);
+			const json = await res.json();
+			assert.equal(json.status, "ok");
+		}
+
+		// /api/health and /api/ready are not probe bypasses and are not registered
+		for (const path of ["/api/health", "/api/ready"]) {
+			const res = await fetch(`${baseUrl}${path}`);
+			assert.equal(res.status, 403);
+			await assert.rejects(() =>
+				fetch(`${baseUrl}${path}`, { headers: { "x-bot-token": "bot-secret-token" } }),
+			);
+		}
+
+		// 2. Proxied request (x-forwarded-for without bot token) is dropped cleanly at HTTP factory level
+		await assert.rejects(
+			() =>
+				new Promise((resolve, reject) => {
+					const req = http.get(
+						`${baseUrl}/ready`,
+						{ headers: { "x-forwarded-for": "203.0.113.5" } },
+						(res) => resolve(res.statusCode),
+					);
+					req.on("error", reject);
+				}),
+		);
+
+		// 3. Valid x-bot-token bypasses x-forwarded-for restriction
+		const botReadyRes = await fetch(`${baseUrl}/ready`, {
+			headers: {
+				"x-forwarded-for": "203.0.113.5",
+				"x-bot-token": "bot-secret-token",
+			},
+		});
+		assert.equal(botReadyRes.status, 200);
+
+		// 4. DB / Redis failure flips /ready to 503 while /health stays 200
+		dbUp = false;
+		const dbDownReady = await fetch(`${baseUrl}/ready`);
+		assert.equal(dbDownReady.status, 503);
+		assert.deepEqual(await dbDownReady.json(), {
+			status: "error",
+			checks: { db: "error", redis: "ok" },
+		});
+		assert.equal((await fetch(`${baseUrl}/health`)).status, 200);
+
+		dbUp = true;
+		redisUp = false;
+		const redisDownReady = await fetch(`${baseUrl}/ready`);
+		assert.equal(redisDownReady.status, 503);
+		assert.deepEqual(await redisDownReady.json(), {
+			status: "error",
+			checks: { db: "ok", redis: "error" },
+		});
+
+		// 5. Graceful shutdown flips both /health and /ready to 503
+		redisUp = true;
+		shuttingDown = true;
+		assert.equal((await fetch(`${baseUrl}/health`)).status, 503);
+		assert.equal((await fetch(`${baseUrl}/ready`)).status, 503);
 	} finally {
 		await app.close();
 	}
