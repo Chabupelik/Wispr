@@ -8,10 +8,30 @@ export function isProbePath(rawUrl) {
 	return PROBE_PATHS.has(pathname);
 }
 
-export function isLoopbackAddress(rawIp) {
+function isPrivateIpv4(ip) {
+	const parts = ip.split(".");
+	if (parts.length !== 4) return false;
+	const nums = parts.map((p) => Number(p));
+	if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+	const [a, b] = nums;
+	if (a === 127 || a === 10) return true;
+	if (a === 172 && b >= 16 && b <= 31) return true;
+	if (a === 192 && b === 168) return true;
+	return false;
+}
+
+export function isLocalNetworkAddress(rawIp) {
 	if (!rawIp || typeof rawIp !== "string") return false;
-	const normalized = rawIp.trim().toLowerCase().replace(/^::ffff:/, "");
-	return normalized === "::1" || normalized === "127.0.0.1" || normalized.startsWith("127.");
+	const normalized = rawIp.trim().toLowerCase().split("%")[0].replace(/^::ffff:/, "");
+	if (normalized === "::1") return true;
+	if (isPrivateIpv4(normalized)) return true;
+	// IPv6 ULA (fc00::/7) or link-local (fe80::/10)
+	const firstHextet = Number.parseInt(normalized.split(":")[0] || "", 16);
+	if (!Number.isNaN(firstHextet) && normalized.includes(":")) {
+		if ((firstHextet & 0xfe00) === 0xfc00) return true;
+		if ((firstHextet & 0xffc0) === 0xfe80) return true;
+	}
+	return false;
 }
 
 export function isProbeAuthorized(req, security) {
@@ -19,11 +39,15 @@ export function isProbeAuthorized(req, security) {
 	if (security?.isValidBotToken(botToken)) {
 		return true;
 	}
-	if (req?.headers?.["x-forwarded-for"]) {
+	if (
+		req?.headers?.["x-forwarded-for"] ||
+		req?.headers?.["x-real-ip"] ||
+		req?.headers?.forwarded
+	) {
 		return false;
 	}
 	const socketIp = req?.raw?.socket?.remoteAddress || req?.socket?.remoteAddress || req?.ip;
-	return isLoopbackAddress(socketIp);
+	return isLocalNetworkAddress(socketIp);
 }
 
 function withTimeout(promise, timeoutMs, label) {

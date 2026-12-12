@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import {
+	isLocalNetworkAddress,
+	isProbeAuthorized,
+} from "../src/api/health.routes.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { loadSettings } from "../src/core/config.js";
 import { createContainer } from "../src/core/container.js";
@@ -584,6 +588,22 @@ test("health and readiness probes verify dependencies, shutdown state, and restr
 		shuttingDown = true;
 		assert.equal((await fetch(`${baseUrl}/health`)).status, 503);
 		assert.equal((await fetch(`${baseUrl}/ready`)).status, 503);
+
+		// 6. Docker bridge IP without proxy headers is authorized; public IPs or x-real-ip are rejected
+		assert.equal(isLocalNetworkAddress("::ffff:172.18.0.1"), true);
+		assert.equal(isLocalNetworkAddress("85.192.24.33"), false);
+		assert.equal(
+			isProbeAuthorized({ headers: {}, socket: { remoteAddress: "::ffff:172.18.0.1" } }, container.security),
+			true,
+		);
+		assert.equal(
+			isProbeAuthorized({ headers: { "x-real-ip": "85.192.24.33" }, socket: { remoteAddress: "::ffff:172.18.0.1" } }, container.security),
+			false,
+		);
+		assert.equal(
+			isProbeAuthorized({ headers: {}, socket: { remoteAddress: "85.192.24.33" } }, container.security),
+			false,
+		);
 	} finally {
 		await app.close();
 	}
