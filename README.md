@@ -1,12 +1,14 @@
 # Wispr
 
-Десктопный браузер для Windows с двумя режимами работы: маскировочной оболочкой под Google Chrome и изолированной сессией поверх собственного WebSocket-туннеля (WISP). Вход в защищённый режим выполняется по одноразовому коду (`id-секрет`) из Telegram-бота через zero-knowledge обмен ключами **SPAKE2**, без хранения постоянных паролей, общих зашитых ключей шифрования и истории посещений на диске.
+**English** | [Русский](README.ru.md)
+
+A Windows desktop browser with two operating modes: a Google Chrome disguise shell and an isolated session routed through a custom WebSocket tunnel (WISP). Entering protected mode uses a one-time code (`id-secret`) issued by a Telegram bot via zero-knowledge **SPAKE2** key exchange, with no permanent passwords, shared hardcoded encryption keys, or browsing history stored on disk.
 
 ---
 
-## Архитектура
+## Architecture
 
-Проект состоит из трёх компонентов: **Desktop Client** (Windows, Rust/Tauri v2 + Vue 3 + WebView2), **Backend Gateway** (Node.js/Fastify + собственный WISP-шлюз, PostgreSQL, Redis) и **Telegram Bot** (Python/`aiogram` 3.x).
+The project consists of three components: **Desktop Client** (Windows, Rust/Tauri v2 + Vue 3 + WebView2), **Backend Gateway** (Node.js/Fastify + custom WISP gateway, PostgreSQL, Redis), and **Telegram Bot** (Python/`aiogram` 3.x).
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -18,7 +20,7 @@
 ┌───────────────────────────────────▼────────────────────────────────────┐
 │                    Backend Gateway (Fastify, Node.js)                  │
 │  ┌──────────────────────────────────────────────────────────────────┐  │
-│  │ WispGateway (ws): мультиплексирование TCP-стримов, flow control   │  │
+│  │ WispGateway (ws): TCP stream multiplexing, flow control          │  │
 │  ├──────────────────────────────────────────────────────────────────┤  │
 │  │ SPAKE2+HKDF Auth, IP/TG Whitelist, Traffic/Logs, SSE Control     │  │
 │  └───────────────┬──────────────────────────────────┬───────────────┘  │
@@ -26,97 +28,99 @@
                    │                                  │
 ┌──────────────────▼──────────────┐       ┌───────────▼──────────────────┐
 │          PostgreSQL 15          │       │           Redis 7            │
-│ Пользователи, whitelist, логи   │       │ OTP (120 с), сессии, ключи   │
+│ Users, whitelist, logs          │       │ OTP (120s), sessions, keys   │
 └─────────────────────────────────┘       └──────────────────────────────┘
                    ▲
                    │ HTTP API (x-bot-token)
 ┌──────────────────┴──────────────┐
 │     Telegram Bot (aiogram)      │
-│ OTP-вход, логи, управление ПК   │
+│ OTP login, logs, PC control     │
 └─────────────────────────────────┘
 ```
 
-### Сетевой контур и туннель
+### Network Boundary and Tunnel
 
-* **Локальный loopback-прокси (`127.0.0.1:<port>`):** на старте клиента ядро Rust поднимает локальный TCP-прокси и передаёт его в WebView2 через `--proxy-server`. До входа работает `ProxyMode::Transparent` (прямой выход либо `VITE_UPSTREAM_PROXY`), после входа включается `ProxyMode::Tunnel`.
-* **WISP over WebSocket (`wisp.rs` <-> `WispGateway.js`):** HTTP/HTTPS-трафик (`CONNECT` и обычные запросы) мультиплексируется в TCP-потоки (`WISP_STREAM_TCP`) внутри одного WebSocket-соединения. UDP не туннелируется; в WebView2 отключены QUIC (`--disable-quic`) и не-проксированный WebRTC UDP (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`).
-* **Killswitch и авто-переподключение:** в режиме `Tunnel` при отсутствии живого WISP-сокета локальный прокси сразу отвечает `502`, не выпуская трафик напрямую. При обрыве связи `TunnelManager` переподключается с нарастающей задержкой (`300 мс` – `5 с`).
-* **Потоки и защита от SSRF:** на сокетах включён `TCP_NODELAY`, отключён `perMessageDeflate`, работает управление окном (`WISP_TYPE_CONTINUE`) и fair-scheduling потоков. На бэкенде есть DNS-кэш с приоритетом IPv4 и фильтр `isBlockedIp` (блокирует loopback, приватные, CGNAT, link-local и multicast адреса).
-
----
-
-## Режимы работы и изоляция в клиенте
-
-* **Маскировочный режим (`FakeChromeView.vue`):** интерфейс имитирует Chrome со стартовой вкладкой `google.com`. Для входа в защищённый режим в адресную строку вводится `372://<id>-<8-значный_секрет>` из Telegram-бота.
-* **Защищённый режим (`BrowserView.vue`):** отдельная сессия с поиском по умолчанию через DuckDuckGo, вкладками с перетаскиванием и `target="_blank"`, масштабированием (`50%–250%`), загрузками в `%USERPROFILE%\Downloads` (виджет `DownloadsWidget.vue`, круговой индикатор прогресса в панели, декодирование имён файлов), поиском по странице (`FindWidget.vue`) и полноэкранным режимом (`F11`/`Esc` через WebView2 и `keyboard_hook.rs`). Кнопка выхода закрывает вкладки, останавливает туннель, обнуляет ключи в Rust и отправляет `POST /api/auth/logout`.
-* **Изоляция данных WebView2:** дочерние вкладки и окна запускаются с `.incognito(true)`, `--disk-cache-size=1`, `--media-cache-size=1`, `--disable-http-cache` и рабочей папкой `%TEMP%\ShellCache\s_<pid>`. При старте удаляются устаревшие папки мёртвых PID. При закрытии окна (`force_exit`) ключи и `TunnelCredentials` затираются через `zeroize`, WebView закрываются, и дочерний процесс `--wispr-clean-cache` удаляет `%TEMP%\ShellCache\s_<pid>`.
-* **Среда браузера:** задаётся User-Agent Chrome, флаг `--disable-blink-features=AutomationControlled`, отключён `UserAgentClientHint`, в страницы инжектируется `navigator.userAgentData`. Всплывающие окна меню и загрузок привязаны к главному окну через `GWLP_HWNDPARENT`.
+* **Local Loopback Proxy (`127.0.0.1:<port>`):** On startup, the Rust core starts a local TCP proxy and passes it to WebView2 via `--proxy-server`. Before login it operates in `ProxyMode::Transparent` (direct egress or `VITE_UPSTREAM_PROXY`), and after login it switches to `ProxyMode::Tunnel`.
+* **WISP over WebSocket (`wisp.rs` <-> `WispGateway.js`):** HTTP/HTTPS traffic (`CONNECT` and plain requests) is multiplexed into TCP streams (`WISP_STREAM_TCP`) inside a single WebSocket connection. UDP is not tunneled; QUIC (`--disable-quic`) and non-proxied WebRTC UDP (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`) are disabled in WebView2.
+* **Killswitch & Auto-Reconnect:** In `Tunnel` mode, if no live WISP socket is active, the local proxy immediately returns `502` without leaking direct traffic. On disconnects, `TunnelManager` reconnects with exponential backoff (`300 ms` – `5 s`).
+* **Streams & SSRF Protection:** Sockets enable `TCP_NODELAY`, disable `perMessageDeflate`, and enforce flow-control windows (`WISP_TYPE_CONTINUE`) with fair stream scheduling. The backend includes an IPv4-prioritized DNS cache and `isBlockedIp` filtering (blocking loopback, private, CGNAT, link-local, and multicast ranges).
 
 ---
 
-## Безопасность и управление через Telegram
+## Operating Modes and Client Isolation
 
-* **Вход по SPAKE2 (`Ed25519`) и привязка к HWID:**
-  * Бот запрашивает одноразовый код формата `<4-значный_id>-<8-значный_секрет>` (Redis `otp_id:<id>`, TTL `120` с, не более `5` попыток).
-  * Клиент (внутри Rust `SessionCryptoManager`) и сервер (`spake2.js`) выполняют обмен точками `POST /api/auth/exchange` и взаимное HMAC-подтверждение `POST /api/auth/exchange/confirm` (`proof` и `server_proof`), не передавая сам секретный код по сети.
-  * Аппаратный идентификатор `device_id` (Windows `MachineGuid` + бренд/вендор CPU; если `MachineGuid` недоступен — CPU/RAM) хэшируется на сервере через `HMAC-SHA256(deviceId, JWT_SECRET)` в `deviceHash` и проверяется при рефреше токенов и подключении WISP.
-* **Разделение сессионных ключей (`HKDF-SHA256`):** из общего мастер-ключа SPAKE2 на сервере и в Rust выводятся независимые 256-битные ключи:
-  * `wispKey` (`AES-256-GCM`) — шифрование бинарных фреймов WISP-туннеля;
-  * `wispMacKey` (`HMAC-SHA256`) — подпись WebSocket handshake `X-Wisp-Signature` (с окном времени 1 час);
-  * `apiKey` (`AES-256-GCM`) — шифрование/расшифровка авторизованных API-запросов и ответов (`X-Encrypted-Payload: 1`, `X-Session-Uid`). Pre-auth запросы до логина (`/api/device/event`, `/api/auth/exchange*`) идут обычным JSON поверх HTTPS.
-* **Защита памяти и ограничения:** все криптоключи, токены туннеля и буферы SPAKE2 в Rust обёрнуты в `zeroize`/`ZeroizeOnDrop`. При снятии дампа живого процесса до логаута/закрытия или на уровне ОС (Prefetch, Amcache, `$MFT`, системные логи, локально сохранённые файлы в `%USERPROFILE%\Downloads`) следы самой ОС приложением не модифицируются.
-* **Пулы поддоменов и фильтрация:** API и WISP распределяются между `stream.*`, `cdn.*`, `media.*`, `edge.*`, `assets.*`. Сервер фильтрует HTTP и WebSocket по IP/CIDR-whitelist из PostgreSQL; доступ к боту ограничен по `ADMIN_ID` и TG-whitelist. В БД фиксируются `device_events` (TTL 30 дней) и метаданные `wisp_logs` (`target_host`, `target_port`, TTL 3 дня).
-* **Удалённые команды по SSE (`/api/events`):**
-  * `find` — показывает поверх экрана всплывающий баннер `find-widget` для поиска устройства;
-  * `norm` — возвращает клиент в маскировочный режим, обнуляет сессионные ключи и закрывает WISP-сокеты;
-  * `del` — обнуляет ключи/туннель в памяти (`zeroize`), закрывает WebView и через нативный headless-worker (без `powershell.exe` и без `CREATE_BREAKAWAY_FROM_JOB`, с `cmd.exe` fallback при запрете запуска копии из `%TEMP%`) перезаписывает случайными байтами и удаляет `.exe` и `%TEMP%\ShellCache\s_<pid>` с повторными попытками.
-* **Команды Telegram-бота (`telegram_bot/app/routers/`):**
-  * `/start`, `/help` — регистрация и инструкция;
-  * `/login`, `/code`, `/otp` — генерация одноразового кода `372://<id>-<секрет>` (сообщения автоудаляются по TTL);
-  * `/admin` — панель администратора: юзеры и HWID-имена, логи устройств/WISP, статистика трафика/доменов, управление IP/TG whitelist и отправка `find` / `norm` / `del`.
+* **Disguise Mode (`FakeChromeView.vue`):** Mimics Chrome with `google.com` as the initial tab. Entering `372://<id>-<8-char_secret>` from the Telegram bot into the address bar initiates protected mode login.
+* **Protected Mode (`BrowserView.vue`):** Isolated session with DuckDuckGo default search, draggable tabs with `target="_blank"` support, zoom (`50%–250%`), downloads to `%USERPROFILE%\Downloads` (`DownloadsWidget.vue`, toolbar circular progress indicator, filename decoding), in-page search (`FindWidget.vue`), and fullscreen (`F11`/`Esc` via WebView2 and `keyboard_hook.rs`). Clicking Exit closes all tabs, stops the tunnel, zeroes out keys in Rust, and calls `POST /api/auth/logout`.
+* **WebView2 Data Isolation:** Child tabs and windows launch with `.incognito(true)`, `--disk-cache-size=1`, `--media-cache-size=1`, `--disable-http-cache`, and working directory `%TEMP%\ShellCache\s_<pid>`. Stale directories from dead PIDs are cleaned on startup. On window close (`force_exit`), keys and `TunnelCredentials` are wiped via `zeroize`, WebViews are closed, and a child `--wispr-clean-cache` process removes `%TEMP%\ShellCache\s_<pid>`.
+* **Browser Environment:** Sets a Chrome User-Agent, passes `--disable-blink-features=AutomationControlled`, disables `UserAgentClientHint`, and injects `navigator.userAgentData` into pages. Menu and download popups attach to the main window via `GWLP_HWNDPARENT`.
 
 ---
 
-## Стек технологий
+## Security and Telegram Control
 
-| Компонент | Технологии |
+* **SPAKE2 (`Ed25519`) Login & HWID Binding:**
+  * The bot issues a one-time code formatted as `<4-char_id>-<8-char_secret>` (Redis `otp_id:<id>`, TTL `120s`, up to `5` attempts).
+  * The client (inside Rust `SessionCryptoManager`) and server (`spake2.js`) perform point exchange via `POST /api/auth/exchange` and mutual HMAC verification via `POST /api/auth/exchange/confirm` (`proof` and `server_proof`) without ever transmitting the raw secret over the network.
+  * Hardware identifier `device_id` (Windows `MachineGuid` + CPU brand/vendor, falling back to CPU/RAM if `MachineGuid` is unavailable) is hashed server-side via `HMAC-SHA256(deviceId, JWT_SECRET)` into `deviceHash` and verified on token refresh and WISP connections.
+* **Session Key Separation (`HKDF-SHA256`):** Separate 256-bit keys are derived on both server and Rust from the shared SPAKE2 master key:
+  * `wispKey` (`AES-256-GCM`) — encrypts binary WISP tunnel frames;
+  * `wispMacKey` (`HMAC-SHA256`) — signs the WebSocket handshake `X-Wisp-Signature` (1-hour time window);
+  * `apiKey` (`AES-256-GCM`) — encrypts/decrypts authenticated API requests and responses (`X-Encrypted-Payload: 1`, `X-Session-Uid`). Pre-auth requests prior to login (`/api/device/event`, `/api/auth/exchange*`) use plain JSON over HTTPS.
+* **Memory Protection & Scope Limits:** All crypto keys, tunnel tokens, and SPAKE2 buffers in Rust are wrapped in `zeroize`/`ZeroizeOnDrop`. Note that dumping a live process prior to logout/exit or inspecting OS-level artifacts (Prefetch, Amcache, `$MFT`, system logs, or files downloaded to `%USERPROFILE%\Downloads`) is outside scope, as the application does not alter OS forensic state.
+* **Subdomain Pools & Filtering:** API and WISP traffic are distributed across `stream.*`, `cdn.*`, `media.*`, `edge.*`, `assets.*`. The server filters HTTP and WebSocket connections by PostgreSQL IP/CIDR whitelists; bot access is restricted by `ADMIN_ID` and the TG whitelist. The database records `device_events` (30-day TTL) and `wisp_logs` metadata (`target_host`, `target_port`, 3-day TTL).
+* **Remote SSE Commands (`/api/events`):**
+  * `find` — overlays a `find-widget` banner on screen to help locate the device;
+  * `norm` — returns the client to disguise mode, wipes session keys, and closes WISP sockets;
+  * `del` — wipes keys/tunnel state in memory (`zeroize`), closes WebViews, and uses a native headless worker (without `powershell.exe` or `CREATE_BREAKAWAY_FROM_JOB`, with a `cmd.exe` fallback if launching copies from `%TEMP%` is blocked) to overwrite with random bytes and delete the `.exe` and `%TEMP%\ShellCache\s_<pid>` with retries.
+* **Telegram Bot Commands (`telegram_bot/app/routers/`):**
+  * `/start`, `/help` — registration and usage guide;
+  * `/login`, `/code`, `/otp` — generate a one-time `372://<id>-<secret>` code (messages auto-delete after TTL);
+  * `/admin` — admin panel: users and HWID names, device/WISP logs, traffic/domain statistics, IP/TG whitelist management, and sending `find` / `norm` / `del`.
+
+---
+
+## Technology Stack
+
+| Component | Technologies |
 |---|---|
 | **Desktop Core** | Rust, Tauri v2, Tokio, `tokio-tungstenite`, `spake2`, `hkdf`, `hmac`, `aes-gcm`, `zeroize`, `webview2-com`, Win32 API |
 | **Web Engine** | Microsoft Edge WebView2 (InPrivate / Incognito) |
 | **Desktop UI** | Vue 3, Vite, Pinia, Tailwind CSS, Axios |
 | **Backend Gateway** | Node.js 18+, Fastify, `ws`, `@noble/curves`, `pg`, `redis`, `jsonwebtoken`, SSE |
-| **Базы данных** | PostgreSQL 15, Redis 7 |
+| **Databases** | PostgreSQL 15, Redis 7 |
 | **Telegram Bot** | Python 3.10+, `aiogram` 3.x, `aiohttp` |
-| **Инфраструктура** | Docker (`node:18-alpine`, `python:3.10-slim`), Docker Compose, GitHub Actions, Nginx |
+| **Infrastructure** | Docker (`node:18-alpine`, `python:3.10-slim`), Docker Compose, GitHub Actions, Nginx |
 
 ---
 
-## Структура репозитория
+## Repository Structure
 
 ```text
 .
-├── backend/                  # Fastify API (api/v1, repositories, schemas, models, services, migrations) и тесты
-├── desktop/                  # Десктопный клиент (Vue 3 фронтенд + Rust/Tauri src-tauri)
-├── telegram_bot/             # Telegram-бот (routers, services, repositories, middlewares, filters, keyboards, schemas, states, pyproject.toml, tests)
-├── .github/workflows/        # CI (bot: ruff/mypy/compile/pytest; backend: eslint/test; desktop: eslint/rustfmt) и автодеплой на VPS
-├── docker-compose.yml        # Сервисы db, redis, backend (127.0.0.1:9000 -> 8080) и bot
-├── Dockerfile                # Образ backend на node:18-alpine
-├── .env.example              # Шаблон переменных окружения сервера
-└── desktop/.env.example      # Шаблон переменных окружения сборки клиента
+├── backend/                  # Fastify API (api/v1, repositories, schemas, models, services, migrations) and tests
+├── desktop/                  # Desktop client (Vue 3 frontend + Rust/Tauri src-tauri)
+├── telegram_bot/             # Telegram bot (routers, services, repositories, middlewares, filters, keyboards, schemas, states, pyproject.toml, tests)
+├── .github/workflows/        # CI (bot: ruff/mypy/compile/pytest; backend: eslint/test; desktop: eslint/rustfmt) and VPS auto-deploy
+├── docker-compose.yml        # Services: db, redis, backend (127.0.0.1:9000 -> 8080), and bot
+├── Dockerfile                # Backend image based on node:18-alpine
+├── README.md                 # English documentation (primary)
+├── README.ru.md              # Russian documentation
+├── .env.example              # Server environment variables template
+└── desktop/.env.example      # Client build environment variables template
 ```
 
 ---
 
-## Сборка и запуск
+## Build & Run
 
-### 1. Серверная часть (VPS)
+### 1. Server Setup (VPS)
 
-1. Создайте `.env` в корне репозитория на основе шаблона:
+1. Create `.env` at the repository root from the template:
    ```bash
    cp .env.example .env
    ```
 
-2. Заполните `.env`:
+2. Fill in `.env`:
    ```env
    PORT=8080
    ROOT_DOMAIN=example.com
@@ -135,35 +139,35 @@
    ADMIN_ID=123456789
    ```
 
-3. Запустите стек через Docker Compose:
+3. Start the stack with Docker Compose:
    ```bash
    docker compose up -d --build
    ```
-   При запуске `backend` применяет SQL-миграции из `backend/migrations/versions/` (таблица `schema_migrations`). Для ручного управления есть `npm --prefix backend run migrate`, `migrate:status` и `migrate:create <name>`. Контейнер слушает `127.0.0.1:9000` -> `8080`; перед ним нужен Nginx с TLS (`HTTPS`/`WSS`) для основного домена и `stream.*`, `cdn.*`, `media.*`, `edge.*`, `assets.*`. Эндпоинт `GET /api/browser/download/:filename` раздаёт `.exe` из `./releases`.
+   On startup, `backend` applies SQL migrations from `backend/migrations/versions/` (`schema_migrations` table). For manual control, use `npm --prefix backend run migrate`, `migrate:status`, and `migrate:create <name>`. The container binds `127.0.0.1:9000` -> `8080`; place Nginx with TLS (`HTTPS`/`WSS`) in front for the root domain and `stream.*`, `cdn.*`, `media.*`, `edge.*`, `assets.*`. The `GET /api/browser/download/:filename` endpoint serves `.exe` builds from `./releases`.
 
-### 2. Десктопный клиент (Windows 10/11 x64)
+### 2. Desktop Client (Windows 10/11 x64)
 
-Требуются Rust Toolchain (`>= 1.77.2`), Node.js 18+ и WebView2 Runtime.
+Requires Rust Toolchain (`>= 1.77.2`), Node.js 18+, and WebView2 Runtime.
 
-1. Создайте `desktop/.env` на базе `desktop/.env.example`:
+1. Create `desktop/.env` from `desktop/.env.example`:
    ```bash
    cp desktop/.env.example desktop/.env
    ```
-   Укажите `VITE_API_BASE` и `VITE_API_DOMAIN` (захардкоженные ключи не используются). При необходимости выхода до входа через корпоративный HTTP-прокси можно задать `VITE_UPSTREAM_PROXY=http://host:port`.
+   Configure `VITE_API_BASE` and `VITE_API_DOMAIN` (no hardcoded domains/keys are used). To route pre-login traffic through a corporate HTTP proxy, set `VITE_UPSTREAM_PROXY=http://host:port`.
 
-2. Установите зависимости:
+2. Install dependencies:
    ```bash
    npm --prefix desktop install
    ```
 
-3. Запуск в режиме разработки / релизная сборка портативного `.exe`:
+3. Run in development mode or build a portable `.exe`:
    ```bash
    npm run tauri:dev
    npm --prefix desktop exec -- tauri build --no-bundle
    ```
-   Готовый бинарник собирается в `desktop/src-tauri/target/release/secure-browser.exe`.
+   The compiled binary is written to `desktop/src-tauri/target/release/secure-browser.exe`.
 
-### 3. Тесты и проверки
+### 3. Tests and Checks
 
 ```bash
 cargo test --manifest-path desktop/src-tauri/Cargo.toml
@@ -176,6 +180,6 @@ pip install -r telegram_bot/requirements.txt -r telegram_bot/requirements-dev.tx
 
 ---
 
-## Лицензия
+## License
 
-Проект распространяется под лицензией **[MIT](LICENSE)**.
+This project is licensed under the **[MIT](LICENSE)** License.
