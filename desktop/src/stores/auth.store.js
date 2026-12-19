@@ -38,6 +38,7 @@ export const useAuthStore = defineStore('auth', () => {
     let sseAbortController = null;
     let sseRetryCount = 0;
     let sseRetryTimer = null;
+    let findHideTimer = null;
     let tokenRefreshTimer = null;
     let unlistenTunnelAuth = null;
     let morphTimer = null;
@@ -60,15 +61,18 @@ export const useAuthStore = defineStore('auth', () => {
             clearTimeout(sseRetryTimer);
             sseRetryTimer = null;
         }
-        sseAbortController = new AbortController();
+        const controller = new AbortController();
+        sseAbortController = controller;
 
         fetchEventSource(`${getDynamicApiBase()}/api/events`, {
             headers: {
                 'Authorization': `Bearer ${accessToken.value}`
             },
-            signal: sseAbortController.signal,
+            openWhenHidden: true,
+            signal: controller.signal,
             onopen(response) {
-                if (response.ok) {
+                const contentType = (response.headers.get('content-type') || '').toLowerCase();
+                if (response.ok && contentType.includes('text/event-stream')) {
                     // Успешное подключение — сбрасываем счётчик попыток
                     sseRetryCount = 0;
                     return;
@@ -77,7 +81,7 @@ export const useAuthStore = defineStore('auth', () => {
                     // Токен протух — пробуем обновить и переподключиться
                     throw new Error(`SSE_AUTH_ERROR:${response.status}`);
                 }
-                // Остальные ошибки (5xx, сеть) — бросаем, чтобы сработал onerror
+                // Остальные ошибки (5xx, неверный content-type, сеть) — бросаем, чтобы сработал onerror
                 throw new Error(`SSE_HTTP_ERROR:${response.status}`);
             },
             onmessage(msg) {
@@ -87,9 +91,14 @@ export const useAuthStore = defineStore('auth', () => {
                         if (data.cmd === 'find') {
                             WebviewWindow.getByLabel('find-widget').then(widget => {
                                 if (widget) {
+                                    if (findHideTimer) {
+                                        clearTimeout(findHideTimer);
+                                        findHideTimer = null;
+                                    }
                                     widget.show();
-                                    setTimeout(() => {
+                                    findHideTimer = setTimeout(() => {
                                         widget.hide();
+                                        findHideTimer = null;
                                     }, 10000);
                                 }
                             });
@@ -105,11 +114,14 @@ export const useAuthStore = defineStore('auth', () => {
             },
             onclose() {
                 // Сервер закрыл соединение — переподключаемся через backoff
-                if (!sseAbortController?.signal.aborted) {
+                if (!controller.signal.aborted) {
                     scheduleSSEReconnect();
                 }
             },
             onerror(err) {
+                if (controller.signal.aborted) {
+                    throw err;
+                }
                 const isAuthError = err?.message?.startsWith('SSE_AUTH_ERROR');
                 if (isAuthError) {
                     // Пробуем обновить токен, затем переподключаемся
@@ -121,7 +133,7 @@ export const useAuthStore = defineStore('auth', () => {
                 // Бросаем дальше, чтобы fetch-event-source не делал свой retry
                 throw err;
             }
-        });
+        }).catch(() => {});
     };
 
     const refreshSessionToken = async () => {
@@ -170,17 +182,29 @@ export const useAuthStore = defineStore('auth', () => {
         if (sseAbortController?.signal.aborted) return; // Выход намеренный — не реконнектим
         if (!accessToken.value) return; // Не залогинен
 
+        if (sseRetryTimer) {
+            clearTimeout(sseRetryTimer);
+            sseRetryTimer = null;
+        }
+
         const delay = Math.min(1000 * Math.pow(2, sseRetryCount), SSE_MAX_RETRY_DELAY_MS);
         sseRetryCount++;
         console.warn(`[SSE] Reconnect in ${delay}ms (attempt ${sseRetryCount}, needsRefresh=${needsTokenRefresh})`);
 
         sseRetryTimer = setTimeout(async () => {
+            sseRetryTimer = null;
             if (!accessToken.value) return;
             if (needsTokenRefresh) {
                 try {
                     await refreshSessionToken();
                 } catch (e) {
-                    console.error('[SSE] Token refresh failed, giving up:', e);
+                    const status = e?.response?.status;
+                    if (status === 401 || status === 403) {
+                        console.error('[SSE] Token refresh unauthorized, giving up:', e);
+                        return;
+                    }
+                    console.warn('[SSE] Token refresh failed transiently, retrying:', e);
+                    scheduleSSEReconnect(true);
                     return;
                 }
             }
@@ -192,6 +216,10 @@ export const useAuthStore = defineStore('auth', () => {
         if (sseRetryTimer) {
             clearTimeout(sseRetryTimer);
             sseRetryTimer = null;
+        }
+        if (findHideTimer) {
+            clearTimeout(findHideTimer);
+            findHideTimer = null;
         }
         if (sseAbortController) {
             sseAbortController.abort();

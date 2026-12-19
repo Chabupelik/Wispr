@@ -45,12 +45,25 @@ export class SseService {
 			req.raw.socket.setNoDelay(true);
 		}
 
-		res.writeHead(200, {
+		const headers = {
 			"Content-Type": "text/event-stream",
 			"Cache-Control": "no-cache, no-transform",
 			Connection: "keep-alive",
-			"Access-Control-Allow-Origin": "*",
-		});
+			"X-Accel-Buffering": "no",
+		};
+		const origin = req.headers.origin;
+		if (origin) {
+			headers["Access-Control-Allow-Origin"] = origin;
+			headers["Access-Control-Allow-Credentials"] = "true";
+			headers.Vary = "Origin";
+		} else {
+			headers["Access-Control-Allow-Origin"] = "*";
+		}
+
+		res.writeHead(200, headers);
+		if (typeof res.flushHeaders === "function") {
+			res.flushHeaders();
+		}
 		res.write('data: {"cmd":"connected"}\n\n');
 
 		const key = String(userId);
@@ -91,14 +104,26 @@ export class SseService {
 
 	sendCommand(userId, command) {
 		const clients = this.clientsByUser.get(String(userId));
-		if (!clients || clients.size === 0) return;
+		if (!clients || clients.size === 0) {
+			console.warn(`[SSE] No active SSE clients for user ${userId} (cmd=${command})`);
+			return 0;
+		}
 
 		const frame = `data: ${JSON.stringify({ cmd: command })}\n\n`;
+		let delivered = 0;
 		for (const client of clients) {
 			try {
 				client.write(frame);
+				delivered++;
 			} catch (_) {}
 		}
+
+		if (delivered === 0) {
+			console.warn(`[SSE] No active SSE clients for user ${userId} (cmd=${command})`);
+		} else {
+			console.log(`[SSE] Sent cmd=${command} to ${delivered} client(s) for user ${userId}`);
+		}
+		return delivered;
 	}
 
 	stop() {

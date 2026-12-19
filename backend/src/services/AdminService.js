@@ -29,12 +29,12 @@ export class AdminService {
 			throw new BadRequestError("user_id и command обязательны");
 		}
 		console.log(`[ADMIN CMD RECV] user_id: ${user_id}, command: ${command}`);
-		this.sseService.sendCommand(user_id, command);
+		const delivered = this.sseService.sendCommand(user_id, command);
 
 		if (command === "norm") {
 			this.socketRegistry.closeUserSocketsDelayed(user_id, 3000);
 		}
-		return { status: "ok" };
+		return { status: "ok", delivered };
 	}
 
 	async saveHwidName({ hwid, name }) {

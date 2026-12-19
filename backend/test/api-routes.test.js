@@ -608,3 +608,74 @@ test("health and readiness probes verify dependencies, shutdown state, and restr
 		await app.close();
 	}
 });
+
+test("SSE /api/events sends unbuffered headers and delivers admin commands", async () => {
+	const { app, container, settings } = await buildTestServer();
+	let sseReq = null;
+	try {
+		const address = await app.listen({ port: 0, host: "127.0.0.1" });
+		const baseUrl = typeof address === "string" ? address : `http://127.0.0.1:${address.port}`;
+		const userId = "00000000-0000-0000-0000-000000000042";
+		const token = container.security.signAccessToken({
+			id: userId,
+			username: "sse-user",
+			deviceHash: container.security.hashDeviceId("hw-sse"),
+		});
+
+		const receivedChunks = [];
+		let resolveCommand;
+		const commandReceived = new Promise((resolve) => {
+			resolveCommand = resolve;
+		});
+		let headers;
+		await new Promise((resolve, reject) => {
+			sseReq = http.get(
+				`${baseUrl}/api/events`,
+				{
+					headers: {
+						Authorization: `Bearer ${token}`,
+						Origin: "http://tauri.localhost",
+					},
+				},
+				(res) => {
+					headers = res.headers;
+					assert.equal(res.statusCode, 200);
+					res.on("data", (chunk) => {
+						receivedChunks.push(chunk.toString("utf8"));
+						const combined = receivedChunks.join("");
+						if (combined.includes('"connected"')) {
+							resolve();
+						}
+						if (combined.includes('data: {"cmd":"find"}')) {
+							resolveCommand();
+						}
+					});
+					res.on("error", () => {});
+				},
+			);
+			sseReq.on("error", reject);
+		});
+
+		assert.match(String(headers["content-type"]), /^text\/event-stream/i);
+		assert.equal(headers["x-accel-buffering"], "no");
+		assert.equal(headers["access-control-allow-origin"], "http://tauri.localhost");
+		assert.equal(headers["access-control-allow-credentials"], "true");
+
+		const cmdRes = await app.inject({
+			method: "POST",
+			url: "/api/admin/command",
+			headers: { "x-bot-token": settings.botApiSecret },
+			payload: { user_id: userId, command: "find" },
+		});
+		assert.equal(cmdRes.statusCode, 200);
+		assert.deepEqual(cmdRes.json(), { status: "ok", delivered: 1 });
+
+		await commandReceived;
+	} finally {
+		if (sseReq) {
+			sseReq.destroy();
+		}
+		container.sseService.stop();
+		await app.close();
+	}
+});

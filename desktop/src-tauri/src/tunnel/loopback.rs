@@ -225,8 +225,18 @@ async fn handle_client_connection(
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_host_port(target, 443);
+        let effective_mode = if current_mode == ProxyMode::Tunnel && is_api_bypass_host(&host) {
+            log::debug!(
+                "[LOOPBACK] Bypassing WISP tunnel for backend API host {}:{}",
+                host,
+                port
+            );
+            ProxyMode::Transparent
+        } else {
+            current_mode
+        };
 
-        match current_mode {
+        match effective_mode {
             ProxyMode::Tunnel => match get_live_wisp_client(&wisp_ref) {
                 Ok(wisp_client) => match wisp_client.create_stream(&host, port).await {
                     Ok(mut wisp_stream) => {
@@ -314,8 +324,18 @@ async fn handle_client_connection(
         }
 
         let (host, port) = parse_http_target(target, &request_str);
+        let effective_mode = if current_mode == ProxyMode::Tunnel && is_api_bypass_host(&host) {
+            log::debug!(
+                "[LOOPBACK] Bypassing WISP tunnel for backend API host {}:{}",
+                host,
+                port
+            );
+            ProxyMode::Transparent
+        } else {
+            current_mode
+        };
 
-        match current_mode {
+        match effective_mode {
             ProxyMode::Tunnel => {
                 match get_live_wisp_client(&wisp_ref) {
                     Ok(wisp_client) => {
@@ -416,6 +436,86 @@ fn parse_http_target(target: &str, request_str: &str) -> (String, u16) {
     }
 }
 
+fn normalize_domain_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let extracted = if trimmed.contains("://") {
+        url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_string()))?
+    } else {
+        let without_path = trimmed
+            .split(&['/', '?', '#'][..])
+            .next()
+            .unwrap_or(trimmed);
+        parse_host_port(without_path, 443).0
+    };
+
+    let normalized = extracted
+        .trim()
+        .trim_start_matches("*.")
+        .trim_matches('.')
+        .to_ascii_lowercase();
+
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn configured_api_domain() -> Option<String> {
+    if let Ok(val) = std::env::var("VITE_API_DOMAIN") {
+        if let Some(domain) = normalize_domain_candidate(&val) {
+            return Some(domain);
+        }
+    }
+    if let Some(val) = option_env!("VITE_API_DOMAIN") {
+        if let Some(domain) = normalize_domain_candidate(val) {
+            return Some(domain);
+        }
+    }
+    if let Ok(val) = std::env::var("VITE_API_BASE") {
+        if let Some(domain) = normalize_domain_candidate(&val) {
+            return Some(domain);
+        }
+    }
+    if let Some(val) = option_env!("VITE_API_BASE") {
+        if let Some(domain) = normalize_domain_candidate(val) {
+            return Some(domain);
+        }
+    }
+    None
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let d = domain
+        .trim()
+        .trim_start_matches("*.")
+        .trim_matches('.')
+        .to_ascii_lowercase();
+
+    if h.is_empty() || d.is_empty() {
+        return false;
+    }
+
+    if h == d {
+        return true;
+    }
+
+    h.len() > d.len() + 1 && h.ends_with(&d) && h.as_bytes()[h.len() - d.len() - 1] == b'.'
+}
+
+fn is_api_bypass_host(host: &str) -> bool {
+    configured_api_domain()
+        .map(|domain| host_matches_domain(host, &domain))
+        .unwrap_or(false)
+}
+
 async fn connect_upstream(host: &str, port: u16) -> std::io::Result<TcpStream> {
     crate::tunnel::upstream::connect_target_with_optional_proxy(host, port)
         .await
@@ -483,5 +583,37 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 502 Bad Gateway"));
 
         server.shutdown();
+    }
+
+    #[test]
+    fn normalize_domain_candidate_extracts_clean_lowercase_host() {
+        assert_eq!(
+            normalize_domain_candidate("https://Chabupelik.SU/api/v1"),
+            Some("chabupelik.su".to_string())
+        );
+        assert_eq!(
+            normalize_domain_candidate("*.chabupelik.su:443/"),
+            Some("chabupelik.su".to_string())
+        );
+        assert_eq!(
+            normalize_domain_candidate("  .chabupelik.su.  "),
+            Some("chabupelik.su".to_string())
+        );
+        assert_eq!(normalize_domain_candidate("   "), None);
+    }
+
+    #[test]
+    fn host_matches_domain_matches_exact_and_subdomains_only() {
+        assert!(host_matches_domain("chabupelik.su", "chabupelik.su"));
+        assert!(host_matches_domain("cdn.chabupelik.su", "chabupelik.su"));
+        assert!(host_matches_domain(
+            "STREAM.CHABUPELIK.SU.",
+            "chabupelik.su"
+        ));
+        assert!(host_matches_domain("a.b.chabupelik.su", "*.chabupelik.su."));
+
+        assert!(!host_matches_domain("evilchabupelik.su", "chabupelik.su"));
+        assert!(!host_matches_domain("example.org", "chabupelik.su"));
+        assert!(!host_matches_domain("", "chabupelik.su"));
     }
 }
