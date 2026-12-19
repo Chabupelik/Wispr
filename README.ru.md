@@ -40,7 +40,7 @@
 
 ### Сетевой контур и туннель
 
-* **Локальный loopback-прокси (`127.0.0.1:<port>`):** на старте клиента ядро Rust поднимает локальный TCP-прокси и передаёт его в WebView2 через `--proxy-server`. До входа работает `ProxyMode::Transparent` (прямой выход либо `VITE_UPSTREAM_PROXY`), после входа включается `ProxyMode::Tunnel`.
+* **Локальный loopback-прокси (`127.0.0.1:<port>`):** на старте клиента ядро Rust поднимает локальный TCP-прокси и передаёт его в WebView2 через `--proxy-server`. До входа работает `ProxyMode::Transparent`, после входа включается `ProxyMode::Tunnel`. Исходящие подключения и в `ProxyMode::Transparent`, и в `WispClient` идут по 3-уровневой цепочке фолбэка в `upstream.rs` (с per-endpoint кэшем доступности и проверкой на старте): опциональный явный `WISPR_UPSTREAM_PROXY` / `VITE_UPSTREAM_PROXY` → системный прокси Windows через `WinHTTP` (PAC `AutoConfigURL`, ручной прокси с bypass list, WPAD) → прямое TCP-соединение. В режиме `ProxyMode::Tunnel` запросы к домену backend API (`VITE_API_DOMAIN` и его поддоменам, например `/api/events` SSE и `/api/auth/refresh`) обходят WISP-туннель в `loopback.rs` и идут через ту же upstream-цепочку, чтобы не заворачиваться обратно в WISP и не упираться в IP whitelist.
 * **WISP over WebSocket (`wisp.rs` <-> `WispGateway.js`):** HTTP/HTTPS-трафик (`CONNECT` и обычные запросы) мультиплексируется в TCP-потоки (`WISP_STREAM_TCP`) внутри одного WebSocket-соединения. UDP не туннелируется; в WebView2 отключены QUIC (`--disable-quic`) и не-проксированный WebRTC UDP (`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`).
 * **Killswitch и авто-переподключение:** в режиме `Tunnel` при отсутствии живого WISP-сокета локальный прокси сразу отвечает `502`, не выпуская трафик напрямую. При обрыве связи `TunnelManager` переподключается с нарастающей задержкой (`300 мс` – `5 с`).
 * **Потоки и защита от SSRF:** на сокетах включён `TCP_NODELAY`, отключён `perMessageDeflate`, работает управление окном (`WISP_TYPE_CONTINUE`) и fair-scheduling потоков. На бэкенде есть DNS-кэш с приоритетом IPv4 и фильтр `isBlockedIp` (блокирует loopback, приватные, CGNAT, link-local и multicast адреса).
@@ -68,7 +68,7 @@
   * `apiKey` (`AES-256-GCM`) — шифрование/расшифровка авторизованных API-запросов и ответов (`X-Encrypted-Payload: 1`, `X-Session-Uid`). Pre-auth запросы до логина (`/api/device/event`, `/api/auth/exchange*`) идут обычным JSON поверх HTTPS.
 * **Защита памяти и ограничения:** все криптоключи, токены туннеля и буферы SPAKE2 в Rust обёрнуты в `zeroize`/`ZeroizeOnDrop`. При снятии дампа живого процесса до логаута/закрытия или на уровне ОС (Prefetch, Amcache, `$MFT`, системные логи, локально сохранённые файлы в `%USERPROFILE%\Downloads`) следы самой ОС приложением не модифицируются.
 * **Пулы поддоменов и фильтрация:** API и WISP распределяются между `stream.*`, `cdn.*`, `media.*`, `edge.*`, `assets.*`. Сервер фильтрует HTTP и WebSocket по IP/CIDR-whitelist из PostgreSQL; доступ к боту ограничен по `ADMIN_ID` и TG-whitelist. В БД фиксируются `device_events` (TTL 30 дней) и метаданные `wisp_logs` (`target_host`, `target_port`, TTL 3 дня).
-* **Удалённые команды по SSE (`/api/events`):**
+* **Удалённые команды по SSE (`/api/events`):** `SseService.js` отправляет `X-Accel-Buffering: no` (отключает буферизацию Nginx) и отражает CORS `Origin`, а клиент подключается с `openWhenHidden: true`, чтобы команды доходили и при свёрнутом или скрытом окне:
   * `find` — показывает поверх экрана всплывающий баннер `find-widget` для поиска устройства;
   * `norm` — возвращает клиент в маскировочный режим, обнуляет сессионные ключи и закрывает WISP-сокеты;
   * `del` — обнуляет ключи/туннель в памяти (`zeroize`), закрывает WebView и через нативный headless-worker (без `powershell.exe` и без `CREATE_BREAKAWAY_FROM_JOB`, с `cmd.exe` fallback при запрете запуска копии из `%TEMP%`) перезаписывает случайными байтами и удаляет `.exe` и `%TEMP%\ShellCache\s_<pid>` с повторными попытками.
@@ -83,7 +83,7 @@
 
 | Компонент | Технологии |
 |---|---|
-| **Desktop Core** | Rust, Tauri v2, Tokio, `tokio-tungstenite`, `spake2`, `hkdf`, `hmac`, `aes-gcm`, `zeroize`, `webview2-com`, Win32 API |
+| **Desktop Core** | Rust, Tauri v2, Tokio, `tokio-tungstenite`, `spake2`, `hkdf`, `hmac`, `aes-gcm`, `zeroize`, `webview2-com`, Win32 / WinHTTP API |
 | **Web Engine** | Microsoft Edge WebView2 (InPrivate / Incognito) |
 | **Desktop UI** | Vue 3, Vite, Pinia, Tailwind CSS, Axios |
 | **Backend Gateway** | Node.js 18+, Fastify, `ws`, `@noble/curves`, `pg`, `redis`, `jsonwebtoken`, SSE |
@@ -143,7 +143,7 @@
    ```bash
    docker compose up -d --build
    ```
-   При запуске `backend` применяет SQL-миграции из `backend/migrations/versions/` (таблица `schema_migrations`). Для ручного управления есть `npm --prefix backend run migrate`, `migrate:status` и `migrate:create <name>`. Контейнер слушает `127.0.0.1:9000` -> `8080`; перед ним нужен Nginx с TLS (`HTTPS`/`WSS`) для основного домена и `stream.*`, `cdn.*`, `media.*`, `edge.*`, `assets.*`. Эндпоинт `GET /api/browser/download/:filename` раздаёт `.exe` из `./releases`.
+   При запуске `backend` применяет SQL-миграции из `backend/migrations/versions/` (таблица `schema_migrations`). Для ручного управления есть `npm --prefix backend run migrate`, `migrate:status` и `migrate:create <name>`. Внутренние пробы `/health` и `/ready` проверяют PostgreSQL и Redis (доступны только с loopback/Docker bridge без прокси-заголовков или по `x-bot-token`) и используются в healthcheck Docker Compose и при проверке деплоя в CI. Контейнер слушает `127.0.0.1:9000` -> `8080`; перед ним нужен Nginx с TLS (`HTTPS`/`WSS`) для основного домена и `stream.*`, `cdn.*`, `media.*`, `edge.*`, `assets.*`. Эндпоинт `GET /api/browser/download/:filename` раздаёт `.exe` из `./releases`.
 
 ### 2. Десктопный клиент (Windows 10/11 x64)
 
@@ -153,7 +153,7 @@
    ```bash
    cp desktop/.env.example desktop/.env
    ```
-   Укажите `VITE_API_BASE` и `VITE_API_DOMAIN` (захардкоженные ключи не используются). При необходимости выхода до входа через корпоративный HTTP-прокси можно задать `VITE_UPSTREAM_PROXY=http://host:port`.
+   Укажите `VITE_API_BASE` и `VITE_API_DOMAIN` (захардкоженные ключи не используются). `VITE_UPSTREAM_PROXY=http://host:port` необязателен (и может переопределяться в рантайме через `WISPR_UPSTREAM_PROXY`): если он не задан или недоступен, клиент автоматически пробует системный прокси Windows (`WinHTTP`: PAC/ручной/WPAD) и затем выходит напрямую — как для pre-login/API-запросов, так и для WISP.
 
 2. Установите зависимости:
    ```bash
@@ -165,7 +165,7 @@
    npm run tauri:dev
    npm --prefix desktop exec -- tauri build --no-bundle
    ```
-   Готовый бинарник собирается в `desktop/src-tauri/target/release/secure-browser.exe`.
+   Готовый бинарник собирается в `desktop/src-tauri/target/release/secure-browser.exe`. Для автономного `.exe` нужно использовать именно `tauri build --no-bundle` (обычный `cargo build` собирает debug-сборку, которая смотрит на `devUrl` `http://127.0.0.1:1493`).
 
 ### 3. Тесты и проверки
 
